@@ -77,6 +77,32 @@ if [ -f "$THEME/ops/tune-asterisk-logger.sh" ]; then
   bash "$THEME/ops/tune-asterisk-logger.sh" || true
 fi
 
+# Predictive dialer runtime module (PHP worker + AMD conf)
+PD_SRC="$THEME/predictive-dialer"
+PD_DEST="/storage/usbdisk1/mikopbx/custom_modules/PredictiveDialerDev"
+if [ -d "$PD_SRC/src" ] && [ -f "$PD_SRC/bin/cli.php" ]; then
+  echo "== install Predictive Dialer module =="
+  docker exec "$CONTAINER" sh -c "mkdir -p '$PD_DEST/bin' '$PD_DEST/src' '$PD_DEST/sql' '$PD_DEST/data' '$PD_DEST/web' '$PD_DEST/asterisk' '$PD_DEST/tests'"
+  docker cp "$PD_SRC/bin/cli.php" "$CONTAINER:$PD_DEST/bin/cli.php"
+  docker cp "$PD_SRC/src/." "$CONTAINER:$PD_DEST/src/"
+  docker cp "$PD_SRC/sql/schema.sql" "$CONTAINER:$PD_DEST/sql/schema.sql"
+  docker cp "$PD_SRC/web/index.php" "$CONTAINER:$PD_DEST/web/index.php"
+  if [ -f "$PD_SRC/asterisk/amd.conf" ]; then
+    docker cp "$PD_SRC/asterisk/amd.conf" "$CONTAINER:$PD_DEST/asterisk/amd.conf"
+    docker cp "$PD_SRC/asterisk/amd.conf" "$CONTAINER:/etc/asterisk/amd.conf"
+    docker exec "$CONTAINER" asterisk -rx "module load app_amd.so" >/dev/null 2>&1 || true
+  fi
+  # Keep existing conf.json / campaign.db on re-deploy
+  docker exec "$CONTAINER" sh -c "test -f '$PD_DEST/conf.json' || true"
+  if ! docker exec "$CONTAINER" test -f "$PD_DEST/conf.json"; then
+    docker cp "$PD_SRC/conf.json" "$CONTAINER:$PD_DEST/conf.json"
+  fi
+  if [ -d "$PD_SRC/tests" ]; then
+    docker cp "$PD_SRC/tests/." "$CONTAINER:$PD_DEST/tests/"
+  fi
+  docker exec "$CONTAINER" php "$PD_DEST/bin/cli.php" status >/dev/null 2>&1 || true
+fi
+
 echo "== restart WorkerApiCommands (CDR API PHP) =="
 if [ -f "$ROOT/theme/restart-api-workers.sh" ]; then
   docker cp "$ROOT/theme/restart-api-workers.sh" "$CONTAINER:/tmp/_fix_workers2.sh"

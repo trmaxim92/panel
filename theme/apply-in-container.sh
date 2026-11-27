@@ -332,6 +332,21 @@ PY
     } >> "$CSS"
   fi
 
+  # Predictive Dialer page CSS (optional inline in custom.css for CSP-safe load)
+  PD_CSS=/usr/www/sites/admin-cabinet/assets/css/PredictiveDialer/predictive-dialer.css
+  if [ -f "$PD_CSS" ] && [ -f "$CSS" ]; then
+    if grep -q 'ss-pd-page-begin' "$CSS"; then
+      awk '/ss-pd-page-begin/{exit} {print}' "$CSS" > /tmp/custom.css.nopd
+      cp /tmp/custom.css.nopd "$CSS"
+    fi
+    {
+      echo ''
+      echo '/* ss-pd-page-begin */'
+      cat "$PD_CSS"
+      echo '/* ss-pd-page-end */'
+    } >> "$CSS"
+  fi
+
   # Strip Miko logo from Cloud STT module header (same approach as Active Calls)
   if [ -f "$STT_MOD/App/Controllers/ModuleCloudSpeechToTextController.php" ]; then
     sed -i 's|$this->view->logoImagePath = .*|$this->view->logoImagePath = '"''"';|' \
@@ -450,6 +465,9 @@ pairs = [
         ('mm_SkyscaleStt', 'Транскрибация Whisper', 'mm_CallRecordings'),
         ('BreadcrumbSkyscaleStt', 'Транскрибация Whisper', 'BreadcrumbCallRecordings'),
         ('SubHeaderSkyscaleStt', 'Локальный Whisper / облако Miko Lab', 'SubHeaderCallRecordings'),
+        ('mm_PredictiveDialer', 'Предиктивный прозвон', 'mm_SkyscaleStt'),
+        ('BreadcrumbPredictiveDialer', 'Предиктивный прозвон', 'BreadcrumbSkyscaleStt'),
+        ('SubHeaderPredictiveDialer', 'Робот звонит клиенту и соединяет с менеджером', 'SubHeaderSkyscaleStt'),
     ]),
     ('/usr/www/src/Common/Messages/en/Common.php', [
         ('mm_Dashboard', 'Dashboard', 'mm_CallDetailRecords'),
@@ -461,6 +479,9 @@ pairs = [
         ('mm_SkyscaleStt', 'Whisper transcription', 'mm_CallRecordings'),
         ('BreadcrumbSkyscaleStt', 'Whisper transcription', 'BreadcrumbCallRecordings'),
         ('SubHeaderSkyscaleStt', 'Local Whisper / Miko Lab cloud', 'SubHeaderCallRecordings'),
+        ('mm_PredictiveDialer', 'Predictive dialer', 'mm_SkyscaleStt'),
+        ('BreadcrumbPredictiveDialer', 'Predictive dialer', 'BreadcrumbSkyscaleStt'),
+        ('SubHeaderPredictiveDialer', 'Robot dials the client and bridges to an agent', 'SubHeaderSkyscaleStt'),
     ]),
 ]
 for path, items in pairs:
@@ -486,6 +507,9 @@ injections = {
             'mm_SkyscaleStt': 'Транскрибация Whisper',
             'BreadcrumbSkyscaleStt': 'Транскрибация Whisper',
             'SubHeaderSkyscaleStt': 'Локальный Whisper / облако Miko Lab',
+            'mm_PredictiveDialer': 'Предиктивный прозвон',
+            'BreadcrumbPredictiveDialer': 'Предиктивный прозвон',
+            'SubHeaderPredictiveDialer': 'Робот звонит клиенту и соединяет с менеджером',
         },
         'anchors': [
             '"mm_CallDetailRecords":"История вызовов"',
@@ -504,6 +528,9 @@ injections = {
             'mm_SkyscaleStt': 'Whisper transcription',
             'BreadcrumbSkyscaleStt': 'Whisper transcription',
             'SubHeaderSkyscaleStt': 'Local Whisper / Miko Lab cloud',
+            'mm_PredictiveDialer': 'Predictive dialer',
+            'BreadcrumbPredictiveDialer': 'Predictive dialer',
+            'SubHeaderPredictiveDialer': 'Robot dials the client and bridges to an agent',
         },
         'anchors': [
             '"mm_CallDetailRecords":"Call history"',

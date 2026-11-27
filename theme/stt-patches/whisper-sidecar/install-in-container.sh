@@ -23,7 +23,7 @@ if [ ! -f "$PRIV/skyscale-provider.json" ]; then
 {
   "provider_mode": "local_whisper",
   "sidecar_url": "http://127.0.0.1:8791",
-  "whisper_model": "base",
+  "whisper_model": "small",
   "whisper_language": "ru"
 }
 EOF

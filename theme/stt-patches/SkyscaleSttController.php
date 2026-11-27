@@ -79,7 +79,7 @@ class SkyscaleSttController extends BaseController
         $defaults = [
             'provider_mode' => 'local_whisper',
             'sidecar_url' => 'http://127.0.0.1:8791',
-            'whisper_model' => 'base',
+            'whisper_model' => 'small',
             'whisper_language' => 'ru',
         ];
         if (!is_readable(self::CONFIG_PATH)) {
@@ -94,9 +94,9 @@ class SkyscaleSttController extends BaseController
         if ($mode !== 'local_whisper' && $mode !== 'mikolab') {
             $mode = 'local_whisper';
         }
-        $model = (string)($data['whisper_model'] ?? 'base');
+        $model = (string)($data['whisper_model'] ?? 'small');
         if (!in_array($model, ['tiny', 'base', 'small'], true)) {
-            $model = 'base';
+            $model = 'small';
         }
         $lang = (string)($data['whisper_language'] ?? 'ru') ?: 'ru';
         $url = (string)($data['sidecar_url'] ?? $defaults['sidecar_url']) ?: $defaults['sidecar_url'];
@@ -130,7 +130,7 @@ class SkyscaleSttController extends BaseController
         }
         $model = $merged['whisper_model'];
         if (!in_array($model, ['tiny', 'base', 'small'], true)) {
-            $model = 'base';
+            $model = 'small';
         }
         $payload = [
             'provider_mode' => $mode,

@@ -34,7 +34,7 @@ final class LocalWhisperAdapter implements SpeechMikoLabV1Adapter
 {
     public function __construct(
         private readonly string $sidecarBaseUrl,
-        private readonly string $defaultModel = 'base',
+        private readonly string $defaultModel = 'small',
         private readonly string $defaultLanguage = 'ru',
         private readonly int $timeoutSeconds = 15,
     ) {

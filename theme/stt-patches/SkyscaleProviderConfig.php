@@ -40,9 +40,9 @@ final class SkyscaleProviderConfig
         if ($mode !== self::MODE_MIKOLAB && $mode !== self::MODE_LOCAL) {
             $mode = self::MODE_LOCAL;
         }
-        $model = (string)($data['whisper_model'] ?? 'base');
+        $model = (string)($data['whisper_model'] ?? 'small');
         if (!in_array($model, ['tiny', 'base', 'small'], true)) {
-            $model = 'base';
+            $model = 'small';
         }
         $lang = (string)($data['whisper_language'] ?? 'ru');
         if ($lang === '') {
@@ -90,9 +90,9 @@ final class SkyscaleProviderConfig
         if ($mode !== self::MODE_MIKOLAB && $mode !== self::MODE_LOCAL) {
             $mode = self::MODE_LOCAL;
         }
-        $model = (string)($data['whisper_model'] ?? 'base');
+        $model = (string)($data['whisper_model'] ?? 'small');
         if (!in_array($model, ['tiny', 'base', 'small'], true)) {
-            $model = 'base';
+            $model = 'small';
         }
         $lang = (string)($data['whisper_language'] ?? 'ru') ?: 'ru';
         $url = (string)($data['sidecar_url'] ?? 'http://127.0.0.1:8791') ?: 'http://127.0.0.1:8791';

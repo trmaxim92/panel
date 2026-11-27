@@ -27,6 +27,7 @@ use MikoPBX\AdminCabinet\Controllers\CallRecordingsController;
 use MikoPBX\AdminCabinet\Controllers\CallQueuesController;
 use MikoPBX\AdminCabinet\Controllers\DashboardController;
 use MikoPBX\AdminCabinet\Controllers\SkyscaleSttController;
+use MikoPBX\AdminCabinet\Controllers\PredictiveDialerController;
 use MikoPBX\AdminCabinet\Controllers\ConferenceRoomsController;
 use MikoPBX\AdminCabinet\Controllers\ConsoleController;
 use MikoPBX\AdminCabinet\Controllers\CustomFilesController;
@@ -134,6 +135,13 @@ class Elements extends Injectable
                     SkyscaleSttController::class => [
                         'caption' => 'mm_SkyscaleStt',
                         'iconclass' => 'microphone',
+                        'action' => 'index',
+                        'param' => '',
+                        'style' => '',
+                    ],
+                    PredictiveDialerController::class => [
+                        'caption' => 'mm_PredictiveDialer',
+                        'iconclass' => 'phone volume',
                         'action' => 'index',
                         'param' => '',
                         'style' => '',

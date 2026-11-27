@@ -1,0 +1,24 @@
+{
+  "ami": {
+    "host": "127.0.0.1",
+    "port": 5038,
+    "user": "phpagi",
+    "secret": "phpagi"
+  },
+  "queue": "QUEUE-F383",
+  "caller_id": "79016206510",
+  "caller_name": "Продажи",
+  "outgoing_context": "outgoing",
+  "ring_timeout_ms": 35000,
+  "poll_seconds": 2,
+  "max_concurrent": 3,
+  "dial_ratio": 1.0,
+  "max_attempts": 3,
+  "retry_delay_minutes": 30,
+  "wrapup_seconds": 3,
+  "stuck_seconds": 90,
+  "amd_enabled": false,
+  "campaign_paused": false,
+  "lab_mode": false,
+  "force_free_agents": 0
+}

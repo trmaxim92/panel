@@ -32,7 +32,7 @@ fi
 
 export WHISPER_HOST=127.0.0.1
 export WHISPER_PORT="$PORT"
-export WHISPER_MODEL="${WHISPER_MODEL:-base}"
+export WHISPER_MODEL="${WHISPER_MODEL:-small}"
 export WHISPER_LANGUAGE="${WHISPER_LANGUAGE:-ru}"
 export WHISPER_JOB_TIMEOUT_SEC="${WHISPER_JOB_TIMEOUT_SEC:-1800}"
 export WHISPER_ALLOWED_PREFIXES="${WHISPER_ALLOWED_PREFIXES:-/storage/usbdisk1/mikopbx,/var/spool/mikopbx/storage,/tmp}"

@@ -1,0 +1,150 @@
+<?php
+declare(strict_types=1);
+
+namespace PredictiveDialerDev;
+
+class AmiClient
+{
+    /** @var resource|null */
+    private $sock = null;
+    private string $host;
+    private int $port;
+    private string $user;
+    private string $secret;
+    private bool $events;
+
+    public function __construct(array $cfg, bool $events = false)
+    {
+        $this->host = $cfg['host'] ?? '127.0.0.1';
+        $this->port = (int)($cfg['port'] ?? 5038);
+        $this->user = $cfg['user'] ?? 'phpagi';
+        $this->secret = $cfg['secret'] ?? 'phpagi';
+        $this->events = $events;
+    }
+
+    public function connect(): void
+    {
+        $errno = 0;
+        $errstr = '';
+        $this->sock = @fsockopen($this->host, $this->port, $errno, $errstr, 5);
+        if (!$this->sock) {
+            throw new \RuntimeException("AMI connect failed: $errstr ($errno)");
+        }
+        stream_set_timeout($this->sock, 5);
+        $banner = fgets($this->sock, 512);
+        if ($banner === false || trim($banner) === '') {
+            throw new \RuntimeException('AMI: empty banner');
+        }
+        $resp = $this->send([
+            'Action' => 'Login',
+            'Username' => $this->user,
+            'Secret' => $this->secret,
+            'Events' => $this->events ? 'on' : 'off',
+        ]);
+        if (($resp['Response'] ?? '') !== 'Success') {
+            throw new \RuntimeException('AMI login failed: ' . ($resp['Message'] ?? 'unknown'));
+        }
+    }
+
+    public function disconnect(): void
+    {
+        if ($this->sock) {
+            try {
+                $this->send(['Action' => 'Logoff'], 3.0);
+            } catch (\Throwable $e) {
+                // ignore
+            }
+            fclose($this->sock);
+            $this->sock = null;
+        }
+    }
+
+    /**
+     * @param array<string,string|int> $fields
+     * @return array<string,string>
+     */
+    public function send(array $fields, float $waitSeconds = 8.0): array
+    {
+        if (!$this->sock) {
+            throw new \RuntimeException('AMI not connected');
+        }
+        if (!isset($fields['ActionID'])) {
+            $fields['ActionID'] = bin2hex(random_bytes(8));
+        }
+        $packet = '';
+        foreach ($fields as $k => $v) {
+            $packet .= $k . ': ' . $v . "\r\n";
+        }
+        $packet .= "\r\n";
+        stream_set_timeout($this->sock, max(1, (int)ceil(min(5, $waitSeconds))));
+        fwrite($this->sock, $packet);
+
+        $actionId = (string)$fields['ActionID'];
+        $deadline = microtime(true) + $waitSeconds;
+        while (microtime(true) < $deadline) {
+            $remaining = max(0.2, $deadline - microtime(true));
+            stream_set_timeout($this->sock, max(1, (int)ceil(min(5, $remaining))));
+            $msg = $this->readMessage();
+            if ($msg === []) {
+                $meta = stream_get_meta_data($this->sock);
+                if (!empty($meta['timed_out'])) {
+                    continue;
+                }
+                continue;
+            }
+            if (isset($msg['Event'])) {
+                continue; // caller should use pollEvent for these when needed
+            }
+            if (($msg['ActionID'] ?? '') === $actionId) {
+                return $msg;
+            }
+        }
+        return ['Response' => 'Error', 'Message' => 'AMI timeout'];
+    }
+
+    /**
+     * Non-blocking-ish event/message poll.
+     * @return array<string,string>|null
+     */
+    public function poll(float $timeoutSeconds = 0.5): ?array
+    {
+        if (!$this->sock) {
+            return null;
+        }
+        stream_set_timeout($this->sock, 0, (int)($timeoutSeconds * 1_000_000) % 1_000_000);
+        // Also set seconds
+        $sec = (int)floor($timeoutSeconds);
+        $usec = (int)(($timeoutSeconds - $sec) * 1_000_000);
+        stream_set_timeout($this->sock, max(0, $sec), max(1000, $usec));
+        $msg = $this->readMessage();
+        return $msg === [] ? null : $msg;
+    }
+
+    /** @return array<string,string> */
+    private function readMessage(): array
+    {
+        $lines = [];
+        while ($this->sock && !feof($this->sock)) {
+            $line = fgets($this->sock, 4096);
+            if ($line === false) {
+                break;
+            }
+            $line = rtrim($line, "\r\n");
+            if ($line === '') {
+                break;
+            }
+            $lines[] = $line;
+        }
+        $out = [];
+        foreach ($lines as $line) {
+            $pos = strpos($line, ':');
+            if ($pos === false) {
+                continue;
+            }
+            $k = substr($line, 0, $pos);
+            $v = trim(substr($line, $pos + 1));
+            $out[$k] = $v;
+        }
+        return $out;
+    }
+}

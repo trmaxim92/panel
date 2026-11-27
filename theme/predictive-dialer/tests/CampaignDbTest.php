@@ -1,0 +1,145 @@
+<?php
+declare(strict_types=1);
+
+use PredictiveDialerDev\CampaignDb;
+
+final class CampaignDbTest
+{
+    private string $dbPath;
+    private CampaignDb $db;
+
+    public function __construct()
+    {
+        $this->dbPath = sys_get_temp_dir() . '/pd_test_' . bin2hex(random_bytes(4)) . '.db';
+        $this->db = new CampaignDb($this->dbPath);
+    }
+
+    public function __destruct()
+    {
+        @unlink($this->dbPath);
+    }
+
+    public function run(): void
+    {
+        echo "== CampaignDbTest ==\n";
+        $this->testNormalizePhone();
+        $this->testAddAndClaim();
+        $this->testFinishDialAttemptRetryThenFinal();
+        $this->testImportText();
+        $this->testMarkCompletedByUniqueId();
+        $this->testRequeueAndClear();
+        $this->testNextDialablePrefersNewThenRetry();
+        $this->testResetStuckDialing();
+    }
+
+    private function testNormalizePhone(): void
+    {
+        Assert::same('79001234567', CampaignDb::normalizePhone('8 (900) 123-45-67'), '8→7 normalize');
+        Assert::same('79001234567', CampaignDb::normalizePhone('9001234567'), '10 digits → 7');
+        Assert::same('79001234567', CampaignDb::normalizePhone('+7 900 123 45 67'), '+7 normalize');
+        Assert::same(null, CampaignDb::normalizePhone('12345'), 'too short → null');
+        Assert::same(null, CampaignDb::normalizePhone('abc'), 'letters → null');
+    }
+
+    private function testAddAndClaim(): void
+    {
+        $id = $this->db->addPhoneReturnId('79001110001');
+        Assert::notNull($id, 'addPhoneReturnId');
+        Assert::true($this->db->addPhone('79001110001') === false, 'duplicate new phone skipped');
+        $lead = $this->db->claimById((int)$id);
+        Assert::notNull($lead, 'claimById');
+        Assert::same('dialing', $lead['status'] ?? null, 'claimed → dialing');
+        Assert::same(1, (int)($lead['attempts'] ?? 0), 'attempts=1 after claim');
+        Assert::same(null, $this->db->claimById((int)$id), 'cannot reclaim dialing lead');
+    }
+
+    private function testFinishDialAttemptRetryThenFinal(): void
+    {
+        $id = (int)$this->db->addPhoneReturnId('79001110002');
+        $this->db->claimById($id); // attempts=1
+        $r = $this->db->finishDialAttempt($id, 'noanswer', 'timeout', null, 3, 1);
+        Assert::same('retry', $r, 'first noanswer → retry');
+        $lead = $this->db->getLead($id);
+        Assert::same('retry', $lead['status'] ?? null, 'status retry');
+        Assert::notNull($lead['retry_after'] ?? null, 'retry_after set');
+
+        // force retry ready
+        $pdo = new PDO('sqlite:' . $this->dbPath);
+        $pdo->exec("UPDATE leads SET retry_after=datetime('now', '-1 minute') WHERE id=$id");
+        $again = $this->db->claimById($id);
+        Assert::notNull($again, 'claim retry-ready');
+        Assert::same(2, (int)($again['attempts'] ?? 0), 'attempts=2');
+
+        $this->db->finishDialAttempt($id, 'failed', 'err', null, 2, 1);
+        $lead = $this->db->getLead($id);
+        Assert::same('failed', $lead['status'] ?? null, 'at max attempts → failed (not retry)');
+    }
+
+    private function testImportText(): void
+    {
+        $db = new CampaignDb(sys_get_temp_dir() . '/pd_imp_' . bin2hex(random_bytes(3)) . '.db');
+        $res = $db->importText("phone,name\n79002220001,Ivan\n89002220002\nbad\n#comment\n79002220001\n");
+        Assert::same(2, $res['added'], 'import added 2');
+        Assert::same(1, $res['skipped'], 'duplicate skipped');
+        Assert::same(1, $res['invalid'], 'invalid counted');
+        @unlink(sys_get_temp_dir() . '/pd_imp_*.db');
+    }
+
+    private function testMarkCompletedByUniqueId(): void
+    {
+        $id = (int)$this->db->addPhoneReturnId('79001110003');
+        $this->db->claimById($id);
+        $this->db->mark($id, 'connected', null, 'Local/x');
+        $this->db->setUniqueId($id, 'uid-10003', 'Local/x');
+        $done = $this->db->markCompletedByUniqueId('uid-10003');
+        Assert::same($id, $done, 'completed by uniqueid');
+        Assert::same('completed', $this->db->getLead($id)['status'] ?? null, 'status completed');
+        Assert::same(null, $this->db->markCompletedByUniqueId('missing'), 'unknown uniqueid');
+    }
+
+    private function testRequeueAndClear(): void
+    {
+        $id = (int)$this->db->addPhoneReturnId('79001110004');
+        $this->db->claimById($id);
+        $this->db->mark($id, 'amd', 'MACHINE', null);
+        // set attempts low so requeue works
+        $pdo = new PDO('sqlite:' . $this->dbPath);
+        $pdo->exec("UPDATE leads SET attempts=1 WHERE id=$id");
+        $n = $this->db->requeueRetryable(3, 1);
+        Assert::true($n >= 1, 'requeueRetryable >=1');
+        Assert::same('retry', $this->db->getLead($id)['status'] ?? null, 'amd → retry');
+
+        $id2 = (int)$this->db->addPhoneReturnId('79001110005');
+        $this->db->claimById($id2);
+        $this->db->mark($id2, 'completed');
+        $cleared = $this->db->clearCompleted();
+        Assert::true($cleared >= 1, 'clearCompleted removed rows');
+    }
+
+    private function testNextDialablePrefersNewThenRetry(): void
+    {
+        $dbPath = sys_get_temp_dir() . '/pd_ord_' . bin2hex(random_bytes(3)) . '.db';
+        $db = new CampaignDb($dbPath);
+        $a = (int)$db->addPhoneReturnId('79003330001');
+        $b = (int)$db->addPhoneReturnId('79003330002');
+        // make B a ready retry, A stays new — new should win first
+        $pdo = new PDO('sqlite:' . $dbPath);
+        $pdo->exec("UPDATE leads SET status='retry', retry_after=datetime('now','-1 minute'), attempts=1 WHERE id=$b");
+        $first = $db->nextDialable();
+        Assert::same($a, (int)($first['id'] ?? 0), 'new before retry');
+        $second = $db->nextDialable();
+        Assert::same($b, (int)($second['id'] ?? 0), 'then ready retry');
+        @unlink($dbPath);
+    }
+
+    private function testResetStuckDialing(): void
+    {
+        $id = (int)$this->db->addPhoneReturnId('79001110006');
+        $this->db->claimById($id);
+        $pdo = new PDO('sqlite:' . $this->dbPath);
+        $pdo->exec("UPDATE leads SET updated_at=datetime('now','-10 minutes') WHERE id=$id");
+        $n = $this->db->resetStuckDialing(60);
+        Assert::true($n >= 1, 'stuck dialing reset');
+        Assert::same('noanswer', $this->db->getLead($id)['status'] ?? null, 'stuck → noanswer');
+    }
+}

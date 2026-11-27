@@ -11,6 +11,8 @@ services:
     ports:
       - "18080:80"
       - "18443:443"
+      # Predictive Dialer DEV UI (php built-in)
+      - "18099:8099"
       # optional local softphone tests (may conflict with other apps)
       - "15060:5060/udp"
       - "15060:5060/tcp"

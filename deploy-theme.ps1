@@ -1,7 +1,7 @@
-# Deploy theme + logo from local machine to VPS MikoPBX via git on server
+# Deploy overlay + theme from local machine to VPS MikoPBX via git on server
 param(
-  [string]$HostName = 'root@159.194.248.186',
-  [string]$RemoteDir = '/opt/skayscale-pbx'
+  [string]$HostName = 'root@45.8.146.21',
+  [string]$RemoteDir = '/opt/skyscale-pbx'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,7 +17,7 @@ else
   cd '$RemoteDir' && git pull --ff-only
 fi
 cd '$RemoteDir'
-bash deploy-theme.sh
+bash deploy-overlay.sh
 "@
 
-Write-Host "OK — theme deployed on VPS"
+Write-Host "OK — overlay+theme deployed on VPS via git"

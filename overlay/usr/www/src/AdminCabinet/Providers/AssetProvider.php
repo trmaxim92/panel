@@ -1102,6 +1102,17 @@ class AssetProvider implements ServiceProviderInterface
         }
     }
 
+    /**
+     * Makes assets for SkyScale predictive dialer page
+     */
+    private function makePredictiveDialerAssets(string $action): void
+    {
+        if ($action === 'index') {
+            $this->semanticCollectionCSS
+                ->addCss('css/PredictiveDialer/predictive-dialer.css', true);
+        }
+    }
+
     private function makeCallDetailRecordsAssets(string $action): void
     {
         if ($action === 'index') {
