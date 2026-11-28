@@ -20,4 +20,4 @@ cd '$RemoteDir'
 bash deploy-overlay.sh
 "@
 
-Write-Host "OK — overlay+theme deployed on VPS via git"
+Write-Host "OK - overlay+theme deployed on VPS via git"
