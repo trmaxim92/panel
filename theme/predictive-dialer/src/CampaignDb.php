@@ -278,8 +278,9 @@ final class CampaignDb
                 "UPDATE leads SET status='dnc', last_error='стоп-лист', updated_at=datetime('now')
                  WHERE status IN ('new','retry') AND phone IN (SELECT phone FROM dnc)"
             );
+            // Legacy pool is only campaign_id=0 — never steal leads from dated campaigns.
             $campSql = $campaignId === null
-                ? '1=1'
+                ? 'campaign_id = 0'
                 : 'campaign_id = ' . (int)$campaignId;
             $row = $this->pdo->query(
                 "SELECT * FROM leads WHERE status='new' AND $campSql
@@ -816,6 +817,13 @@ final class CampaignDb
             $out[] = $r;
         }
         return $out;
+    }
+
+    public function hasRunningCampaigns(): bool
+    {
+        return (int)$this->pdo->query(
+            "SELECT COUNT(*) FROM campaigns WHERE status='running'"
+        )->fetchColumn() > 0;
     }
 
     /** @return list<array<string,mixed>> */

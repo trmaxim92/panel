@@ -203,11 +203,25 @@ class PredictiveDialerController extends BaseController
         $ok = $this->db()->setCampaignStatus($id, $status);
         if ($ok && $status === 'running') {
             $camp = $this->db()->getCampaign($id);
-            if ($camp && !empty($camp['queue'])) {
+            if ($camp) {
                 $cfg = $this->loadConfig();
-                $cfg['queue'] = (string)$camp['queue'];
+                if (!empty($camp['queue'])) {
+                    $cfg['queue'] = (string)$camp['queue'];
+                }
+                $mode = \PredictiveDialerDev\CampaignDb::normalizeMode((string)($camp['mode'] ?? 'manager'));
+                $cfg['amd_enabled'] = !empty($camp['amd_enabled']) || $mode === 'robot';
                 $cfg['campaign_paused'] = false;
+                if (!empty($camp['caller_id'])) {
+                    $cfg['caller_id'] = (string)$camp['caller_id'];
+                }
+                if (!empty($camp['caller_name'])) {
+                    $cfg['caller_name'] = (string)$camp['caller_name'];
+                }
                 $this->saveConfig($cfg);
+                if ($cfg['amd_enabled']) {
+                    $this->requireDialer();
+                    \PredictiveDialerDev\AmdDialplan::install();
+                }
             }
             // auto-start worker if not running
             if (!$this->workerPid(self::MODULE_DIR . '/data/worker.pid')) {

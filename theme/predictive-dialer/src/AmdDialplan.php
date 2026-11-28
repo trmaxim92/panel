@@ -63,11 +63,12 @@ final class AmdDialplan
             'dialplan add extension s,3,Queue(${PRED_QUEUE},tT) into pred-bridge-direct',
             'dialplan add extension s,4,Hangup() into pred-bridge-direct',
 
+            // GotoIf must quote AMDSTATUS — unquoted HUMAN is not a string compare.
             'dialplan remove context pred-bridge',
             'dialplan add extension s,1,NoOp(pred-bridge-amd) into pred-bridge',
             'dialplan add extension s,2,Answer() into pred-bridge',
             'dialplan add extension s,3,AMD() into pred-bridge',
-            'dialplan add extension s,4,GotoIf($[${AMDSTATUS}=HUMAN]?6:9) into pred-bridge',
+            'dialplan add extension s,4,GotoIf($["${AMDSTATUS}"="HUMAN"]?6:9) into pred-bridge',
             'dialplan add extension s,5,NoOp() into pred-bridge',
             'dialplan add extension s,6,UserEvent(PredictiveAmd,LeadID:${PREDICTIVE_LEAD_ID},Status:HUMAN) into pred-bridge',
             'dialplan add extension s,7,Queue(${PRED_QUEUE},tT) into pred-bridge',
@@ -125,7 +126,7 @@ final class AmdDialplan
             . "exten => s,1,NoOp(pred-bridge-amd)\n"
             . " same => n,Answer()\n"
             . " same => n,AMD()\n"
-            . " same => n,GotoIf(\$[\${AMDSTATUS}=HUMAN]?human:machine)\n"
+            . " same => n,GotoIf(\$[\"\${AMDSTATUS}\"=\"HUMAN\"]?human:machine)\n"
             . " same => n(human),UserEvent(PredictiveAmd,LeadID:\${PREDICTIVE_LEAD_ID},Status:HUMAN)\n"
             . " same => n,Queue(\${PRED_QUEUE},tT)\n"
             . " same => n,Hangup()\n"

@@ -124,7 +124,13 @@ final class Dialer
             ];
         }
 
-        // Legacy single-pool (no running campaigns table rows)
+        // Running campaigns exist but all outside schedule — do NOT fall back to legacy
+        // (legacy uses conf.json without campaign AMD/robot settings).
+        if ($this->db->hasRunningCampaigns()) {
+            return ['ok' => true, 'msg' => 'кампании вне окна расписания', 'started' => 0];
+        }
+
+        // Legacy single-pool (no campaign rows in running state)
         return $this->tickOneCampaign(null);
     }
 
