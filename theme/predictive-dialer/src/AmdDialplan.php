@@ -12,50 +12,26 @@ final class AmdDialplan
     {
         $logs = [];
 
-        // Ensure amd.conf exists (module won't load without it on this image)
+        // Always refresh amd.conf (false INITIALSILENCE drops were from aggressive defaults).
         $amdConf = '/etc/asterisk/amd.conf';
-        if (!is_file($amdConf)) {
-            $src = dirname(__DIR__) . '/asterisk/amd.conf';
-            if (is_file($src)) {
-                @copy($src, $amdConf);
-            } else {
-                @file_put_contents($amdConf, "[general]\ninitial_silence=2500\ngreeting=1500\nafter_greeting_silence=800\ntotal_analysis_time=5000\nmin_word_length=100\nbetween_words_silence=50\nmaximum_number_of_words=3\nsilence_threshold=256\n");
-            }
-            $logs[] = ['cmd' => 'write amd.conf', 'code' => 0, 'out' => 'created'];
-        }
+        $src = dirname(__DIR__) . '/asterisk/amd.conf';
+        $body = is_file($src)
+            ? (string)file_get_contents($src)
+            : "[general]\ninitial_silence=4000\ngreeting=1800\nafter_greeting_silence=1000\ntotal_analysis_time=6000\nmin_word_length=100\nbetween_words_silence=50\nmaximum_number_of_words=5\nsilence_threshold=256\nmaximum_word_length=5000\n";
+        @file_put_contents($amdConf, $body);
+        $logs[] = ['cmd' => 'write amd.conf', 'code' => 0, 'out' => 'updated'];
 
         $out = [];
         exec('asterisk -rx ' . escapeshellarg('module load app_amd.so') . ' 2>&1', $out, $code);
         $logs[] = ['cmd' => 'module load app_amd.so', 'code' => $code, 'out' => implode(' | ', $out)];
+        $out = [];
+        exec('asterisk -rx ' . escapeshellarg('module reload app_amd.so') . ' 2>&1', $out, $code);
+        $logs[] = ['cmd' => 'module reload app_amd.so', 'code' => $code, 'out' => implode(' | ', $out)];
 
-        $cmds = [
-            // Direct: Answer → Queue (no AMD). Priorities must start at 1.
-            'dialplan remove context pred-bridge-direct',
-            'dialplan add extension s,1,NoOp(pred-bridge-direct) into pred-bridge-direct',
-            'dialplan add extension s,2,Answer() into pred-bridge-direct',
-            'dialplan add extension s,3,Queue(${PRED_QUEUE},tT) into pred-bridge-direct',
-            'dialplan add extension s,4,Hangup() into pred-bridge-direct',
-
-            // AMD path: Answer → AMD → human→Queue / machine→UserEvent+Hangup
-            // GotoIf jumps to priority 6 (human) or 8 (machine)
-            'dialplan remove context pred-bridge',
-            'dialplan add extension s,1,NoOp(pred-bridge-amd) into pred-bridge',
-            'dialplan add extension s,2,Answer() into pred-bridge',
-            'dialplan add extension s,3,AMD() into pred-bridge',
-            'dialplan add extension s,4,GotoIf($[${AMDSTATUS}=HUMAN]?6:8) into pred-bridge',
-            'dialplan add extension s,5,NoOp(fallthrough) into pred-bridge',
-            'dialplan add extension s,6,UserEvent(PredictiveAmd,LeadID:${PREDICTIVE_LEAD_ID},Status:HUMAN) into pred-bridge',
-            'dialplan add extension s,7,Queue(${PRED_QUEUE},tT) into pred-bridge',
-            'dialplan add extension s,8,UserEvent(PredictiveAmd,LeadID:${PREDICTIVE_LEAD_ID},Status:${AMDSTATUS},Cause:${AMDCAUSE}) into pred-bridge',
-            'dialplan add extension s,9,Hangup() into pred-bridge',
-            // after Queue hangup
-            'dialplan add extension s,10,Hangup() into pred-bridge',
-        ];
-        // Fix: human path must Hangup after Queue — insert Hangup at 8 and shift machine?
-        // Better structure without fallthrough:
-        // 6 UserEvent HUMAN, 7 Queue, 8 Hangup, 9 UserEvent MACHINE, 10 Hangup
-        // And GotoIf ?6:9
-
+        // Priorities (avoid nested quotes — asterisk -rx strips them):
+        // 1 NoOp, 2 Answer, 3 AMD
+        // 4 HUMAN → 10; 5 NOTSURE → 10; 6 INITIALSILENCE* → 10 (likely silent human)
+        // 7–8 real MACHINE hangup; 10–12 queue
         $cmds = [
             'dialplan remove context pred-bridge-direct',
             'dialplan add extension s,1,NoOp(pred-bridge-direct) into pred-bridge-direct',
@@ -63,20 +39,20 @@ final class AmdDialplan
             'dialplan add extension s,3,Queue(${PRED_QUEUE},tT) into pred-bridge-direct',
             'dialplan add extension s,4,Hangup() into pred-bridge-direct',
 
-            // GotoIf must quote AMDSTATUS — unquoted HUMAN is not a string compare.
             'dialplan remove context pred-bridge',
             'dialplan add extension s,1,NoOp(pred-bridge-amd) into pred-bridge',
             'dialplan add extension s,2,Answer() into pred-bridge',
             'dialplan add extension s,3,AMD() into pred-bridge',
-            'dialplan add extension s,4,GotoIf($["${AMDSTATUS}"="HUMAN"]?6:9) into pred-bridge',
-            'dialplan add extension s,5,NoOp() into pred-bridge',
-            'dialplan add extension s,6,UserEvent(PredictiveAmd,LeadID:${PREDICTIVE_LEAD_ID},Status:HUMAN) into pred-bridge',
-            'dialplan add extension s,7,Queue(${PRED_QUEUE},tT) into pred-bridge',
+            'dialplan add extension s,4,GotoIf($[${AMDSTATUS}=HUMAN]?10:5) into pred-bridge',
+            'dialplan add extension s,5,GotoIf($[${AMDSTATUS}=NOTSURE]?10:6) into pred-bridge',
+            'dialplan add extension s,6,GotoIf($[${AMDCAUSE:0:15}=INITIALSILENCE]?10:7) into pred-bridge',
+            'dialplan add extension s,7,UserEvent(PredictiveAmd,LeadID:${PREDICTIVE_LEAD_ID},Status:MACHINE,Cause:${AMDCAUSE}) into pred-bridge',
             'dialplan add extension s,8,Hangup() into pred-bridge',
-            'dialplan add extension s,9,UserEvent(PredictiveAmd,LeadID:${PREDICTIVE_LEAD_ID},Status:${AMDSTATUS},Cause:${AMDCAUSE}) into pred-bridge',
-            'dialplan add extension s,10,Hangup() into pred-bridge',
+            'dialplan add extension s,9,NoOp(amd-pad) into pred-bridge',
+            'dialplan add extension s,10,UserEvent(PredictiveAmd,LeadID:${PREDICTIVE_LEAD_ID},Status:HUMAN,Cause:${AMDCAUSE}) into pred-bridge',
+            'dialplan add extension s,11,Queue(${PRED_QUEUE},tT) into pred-bridge',
+            'dialplan add extension s,12,Hangup() into pred-bridge',
 
-            // Auto-informant: Answer → play greeting → hangup (no queue)
             'dialplan remove context pred-informant',
             'dialplan add extension s,1,NoOp(pred-informant) into pred-informant',
             'dialplan add extension s,2,Answer() into pred-informant',
@@ -113,9 +89,8 @@ final class AmdDialplan
             }
         }
 
-        // Persist snapshot for reinstall after Asterisk reload
         $snap = dirname(__DIR__) . '/asterisk/pred-bridge.conf';
-        $body = "; Predictive dialer bridge contexts (reapplied by AmdDialplan::install)\n"
+        $snapBody = "; Predictive dialer bridge contexts (reapplied by AmdDialplan::install)\n"
             . "; Generated " . date('c') . "\n\n"
             . "[pred-bridge-direct]\n"
             . "exten => s,1,NoOp(pred-bridge-direct)\n"
@@ -126,18 +101,20 @@ final class AmdDialplan
             . "exten => s,1,NoOp(pred-bridge-amd)\n"
             . " same => n,Answer()\n"
             . " same => n,AMD()\n"
-            . " same => n,GotoIf(\$[\"\${AMDSTATUS}\"=\"HUMAN\"]?human:machine)\n"
-            . " same => n(human),UserEvent(PredictiveAmd,LeadID:\${PREDICTIVE_LEAD_ID},Status:HUMAN)\n"
+            . " same => n,GotoIf(\$[\${AMDSTATUS}=HUMAN]?human:checkns)\n"
+            . " same => n(checkns),GotoIf(\$[\${AMDSTATUS}=NOTSURE]?human:checksil)\n"
+            . " same => n(checksil),GotoIf(\$[\${AMDCAUSE:0:15}=INITIALSILENCE]?human:machine)\n"
+            . " same => n(human),UserEvent(PredictiveAmd,LeadID:\${PREDICTIVE_LEAD_ID},Status:HUMAN,Cause:\${AMDCAUSE})\n"
             . " same => n,Queue(\${PRED_QUEUE},tT)\n"
             . " same => n,Hangup()\n"
-            . " same => n(machine),UserEvent(PredictiveAmd,LeadID:\${PREDICTIVE_LEAD_ID},Status:\${AMDSTATUS},Cause:\${AMDCAUSE})\n"
+            . " same => n(machine),UserEvent(PredictiveAmd,LeadID:\${PREDICTIVE_LEAD_ID},Status:MACHINE,Cause:\${AMDCAUSE})\n"
             . " same => n,Hangup()\n\n"
             . "[pred-informant]\n"
             . "exten => s,1,NoOp(pred-informant)\n"
             . " same => n,Answer()\n"
             . " same => n,Playback(hello-world)\n"
             . " same => n,Hangup()\n";
-        @file_put_contents($snap, $body);
+        @file_put_contents($snap, $snapBody);
         $logs[] = ['cmd' => 'snapshot', 'code' => 0, 'out' => $snap];
 
         return $logs;

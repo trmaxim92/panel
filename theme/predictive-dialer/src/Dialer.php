@@ -281,10 +281,13 @@ final class Dialer
             if ($leadId <= 0) {
                 return null;
             }
-            if ($status === 'HUMAN') {
-                // Preserve channel (null must not wipe)
-                $this->db->mark($leadId, 'connected', 'AMD=HUMAN', null);
-                return "лид $leadId человек (AMD)";
+            $cause = (string)($msg['Cause'] ?? '');
+            // Silent pickup is often classified MACHINE/INITIALSILENCE — treat as human.
+            $silentHuman = $status === 'NOTSURE'
+                || ($status === 'MACHINE' && str_starts_with($cause, 'INITIALSILENCE'));
+            if ($status === 'HUMAN' || $silentHuman) {
+                $this->db->mark($leadId, 'connected', 'AMD=' . $status . ' ' . $cause, null);
+                return "лид $leadId человек (AMD {$status}" . ($cause !== '' ? "/{$cause}" : '') . ')';
             }
             $cur = $this->db->getLead($leadId);
             if ($cur && !in_array($cur['status'], ['dialing', 'connected'], true)) {
@@ -293,7 +296,7 @@ final class Dialer
             $final = $this->db->finishDialAttempt(
                 $leadId,
                 'amd',
-                'AMD=' . $status . ' ' . ($msg['Cause'] ?? ''),
+                'AMD=' . $status . ' ' . $cause,
                 null,
                 (int)($this->cfg['max_attempts'] ?? 3),
                 (int)($this->cfg['retry_delay_minutes'] ?? 30)
