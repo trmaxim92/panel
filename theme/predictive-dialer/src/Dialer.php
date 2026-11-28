@@ -196,7 +196,9 @@ final class Dialer
         $cidNum = preg_replace('/\D+/', '', (string)($this->cfg['caller_id'] ?? $phone)) ?: $phone;
         $cidName = preg_replace('/[\r\n"]+/', '', (string)($this->cfg['caller_name'] ?? 'Продажи')) ?: 'Predictive';
         $queue = preg_replace('/[^\w\-]/', '', (string)$this->cfg['queue']) ?? '';
+        // Plusofon PSTN needs real ring time; wizard/UI sometimes saved 5000 and cancelled early (AMI reason=3).
         $timeout = (int)($this->cfg['ring_timeout_ms'] ?? 35000);
+        $timeout = max(20000, min(120000, $timeout));
         $actionId = 'pred-' . $id . '-' . bin2hex(random_bytes(3));
         $mode = CampaignDb::normalizeMode((string)($this->cfg['campaign_mode'] ?? 'manager'));
         $useAmd = !empty($this->cfg['amd_enabled']) || $mode === 'robot';

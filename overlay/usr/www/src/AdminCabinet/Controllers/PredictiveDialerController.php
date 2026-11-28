@@ -154,7 +154,7 @@ class PredictiveDialerController extends BaseController
             'max_concurrent' => (int)$this->request->getPost('max_concurrent'),
             'max_attempts' => (int)$this->request->getPost('max_attempts'),
             'retry_delay_minutes' => (int)$this->request->getPost('retry_delay_minutes'),
-            'ring_timeout_ms' => (int)$this->request->getPost('ring_timeout_ms'),
+            'ring_timeout_ms' => max(20000, min(120000, (int)$this->request->getPost('ring_timeout_ms') ?: 35000)),
             'caller_id' => preg_replace('/\D+/', '', (string)$this->request->getPost('caller_id')) ?? '',
             'caller_name' => trim((string)$this->request->getPost('caller_name')),
             'amd_enabled' => (string)$this->request->getPost('amd_enabled') === '1' || $mode === 'robot',

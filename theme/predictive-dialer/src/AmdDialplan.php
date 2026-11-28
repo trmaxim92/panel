@@ -83,10 +83,33 @@ final class AmdDialplan
             'dialplan add extension s,4,Hangup() into pred-informant',
         ];
 
+        $ami = null;
         foreach ($cmds as $c) {
             $out = [];
+            $code = 0;
             exec('asterisk -rx ' . escapeshellarg($c) . ' 2>&1', $out, $code);
-            $logs[] = ['cmd' => $c, 'code' => $code, 'out' => implode(' | ', $out)];
+            $joined = implode(' | ', $out);
+            if ($code !== 0 || stripos($joined, 'Unable to connect') !== false) {
+                try {
+                    if ($ami === null) {
+                        $ami = self::amiFromConf();
+                    }
+                    if ($ami !== null) {
+                        $ami->send(['Action' => 'Command', 'Command' => $c], 4.0);
+                        $joined = 'AMI Command OK';
+                        $code = 0;
+                    }
+                } catch (\Throwable $e) {
+                    $joined = trim($joined . ' | AMI: ' . $e->getMessage());
+                }
+            }
+            $logs[] = ['cmd' => $c, 'code' => $code, 'out' => $joined];
+        }
+        if ($ami !== null) {
+            try {
+                $ami->disconnect();
+            } catch (\Throwable $e) {
+            }
         }
 
         // Persist snapshot for reinstall after Asterisk reload
@@ -117,5 +140,22 @@ final class AmdDialplan
         $logs[] = ['cmd' => 'snapshot', 'code' => 0, 'out' => $snap];
 
         return $logs;
+    }
+
+    private static function amiFromConf(): ?AmiClient
+    {
+        $confPath = dirname(__DIR__) . '/conf.json';
+        if (!is_file($confPath)) {
+            return null;
+        }
+        try {
+            $cfg = json_decode((string)file_get_contents($confPath), true, 512, JSON_THROW_ON_ERROR);
+            require_once __DIR__ . '/AmiClient.php';
+            $ami = new AmiClient(is_array($cfg['ami'] ?? null) ? $cfg['ami'] : []);
+            $ami->connect();
+            return $ami;
+        } catch (\Throwable $e) {
+            return null;
+        }
     }
 }
