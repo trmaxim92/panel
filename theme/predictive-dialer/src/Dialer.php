@@ -25,6 +25,12 @@ final class Dialer
         if ($queue === '') {
             return 0;
         }
+        // Prefer AMI: php-fpm (www) cannot use asterisk.ctl / `asterisk -rx`.
+        try {
+            return $this->ami->countFreeQueueMembers($queue);
+        } catch (\Throwable $e) {
+            // fall through to CLI parse
+        }
         $out = [];
         exec('asterisk -rx ' . escapeshellarg("queue show $queue") . ' 2>/dev/null', $out);
         $text = implode("\n", $out);

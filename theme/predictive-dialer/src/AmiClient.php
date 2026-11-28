@@ -132,6 +132,48 @@ class AmiClient
         return count($this->eventBuffer);
     }
 
+    /**
+     * Count agents ready to take a call (AMI QueueStatus).
+     * Status 1 = Not in use. Skips paused members.
+     */
+    public function countFreeQueueMembers(string $queue): int
+    {
+        $queue = preg_replace('/[^\w\-]/', '', $queue) ?? '';
+        if ($queue === '') {
+            return 0;
+        }
+        $resp = $this->send([
+            'Action' => 'QueueStatus',
+            'Queue' => $queue,
+        ], 5.0);
+        if (($resp['Response'] ?? '') !== 'Success') {
+            throw new \RuntimeException('QueueStatus failed: ' . ($resp['Message'] ?? 'unknown'));
+        }
+        $free = 0;
+        $deadline = microtime(true) + 4.0;
+        while (microtime(true) < $deadline) {
+            $msg = $this->poll(0.4);
+            if ($msg === null) {
+                continue;
+            }
+            $event = $msg['Event'] ?? '';
+            if ($event === 'QueueStatusComplete') {
+                break;
+            }
+            if ($event !== 'QueueMember') {
+                continue;
+            }
+            if (!empty($msg['Paused']) && (string)$msg['Paused'] !== '0') {
+                continue;
+            }
+            // Asterisk device status: 1 = Not in use
+            if ((string)($msg['Status'] ?? '') === '1') {
+                $free++;
+            }
+        }
+        return $free;
+    }
+
     /** @return array<string,string> */
     private function readMessage(): array
     {
