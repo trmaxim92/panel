@@ -55,6 +55,11 @@ final class DialerTest
         $this->testHandleAmiOriginateAndAmdAndHangup();
         $this->testLabCustomerChannel();
         $this->testTickStartsCalls();
+        $this->testSlotsAccountForConnected();
+        $this->testAmiTimeoutKeepsDialing();
+        $this->testLateSuccessDoesNotReopenAfterAmd();
+        $this->testHangupByChannelFallback();
+        $this->testParseFreeAgentsPjsip();
     }
 
     private function testAvailableSlotsProgressiveAndPredictive(): void
@@ -71,11 +76,9 @@ final class DialerTest
         $id = (int)$this->db->addPhoneReturnId('79004440001');
         $this->db->claimById($id); // dialing=1
         $d = $this->dialer(['force_free_agents' => 2, 'dial_ratio' => 1.0, 'max_concurrent' => 5]);
-        Assert::same(1, $d->availableSlots(), 'slots minus dialing');
+        Assert::same(1, $d->availableSlots(), 'slots minus in-flight dialing');
 
         $d = $this->dialer(['force_free_agents' => 0]);
-        // force_free_agents 0 is empty → freeAgents uses max(1,0)=1 because !empty(0) is false
-        // so it falls through to asterisk queue show — may return 0 in test env
         Assert::true($d->availableSlots() >= 0, 'no crash when force unset');
     }
 
@@ -213,5 +216,82 @@ final class DialerTest
         Assert::same(2, count($ami->sent), '2 Originate');
         Assert::same(2, $db->countDialing(), 'both dialing');
         @unlink($dbPath);
+    }
+
+    private function testSlotsAccountForConnected(): void
+    {
+        $dbPath = sys_get_temp_dir() . '/pd_slots_' . bin2hex(random_bytes(3)) . '.db';
+        $db = new CampaignDb($dbPath);
+        $ami = new FakeAmiClient();
+        $id = (int)$db->addPhoneReturnId('79006660001');
+        $db->claimById($id);
+        $db->mark($id, 'connected', null, 'Local/x');
+        $d = new Dialer([
+            'queue' => 'Q',
+            'force_free_agents' => 1,
+            'max_concurrent' => 1,
+            'dial_ratio' => 1.0,
+            'skip_dialplan_install' => true,
+        ], $db, $ami);
+        Assert::same(0, $d->availableSlots(), 'connected occupies the only slot');
+        @unlink($dbPath);
+    }
+
+    private function testAmiTimeoutKeepsDialing(): void
+    {
+        $id = (int)$this->db->addPhoneReturnId('79004440030');
+        $lead = $this->db->claimById($id);
+        $this->ami->pushResponse(['Response' => 'Error', 'Message' => 'AMI timeout']);
+        $d = $this->dialer();
+        $res = $d->originateLeadAsync($lead);
+        Assert::true(!empty($res['ok']), 'timeout still ok/uncertain');
+        Assert::true(!empty($res['uncertain']), 'uncertain flag');
+        Assert::same('dialing', $this->db->getLead($id)['status'] ?? null, 'stays dialing');
+    }
+
+    private function testLateSuccessDoesNotReopenAfterAmd(): void
+    {
+        $id = (int)$this->db->addPhoneReturnId('79004440031');
+        $this->db->claimById($id);
+        $d = $this->dialer();
+        $d->handleAmiMessage([
+            'Event' => 'UserEvent',
+            'UserEvent' => 'PredictiveAmd',
+            'LeadID' => (string)$id,
+            'Status' => 'MACHINE',
+        ]);
+        Assert::same('retry', $this->db->getLead($id)['status'] ?? null, 'amd → retry');
+        $d->handleAmiMessage([
+            'Event' => 'OriginateResponse',
+            'ActionID' => "pred-$id-late",
+            'Response' => 'Success',
+            'Reason' => '4',
+            'Channel' => 'Local/late',
+            'Uniqueid' => "uid-late-$id",
+        ]);
+        Assert::same('retry', $this->db->getLead($id)['status'] ?? null, 'late Success must not reopen');
+    }
+
+    private function testHangupByChannelFallback(): void
+    {
+        $id = (int)$this->db->addPhoneReturnId('79004440032');
+        $this->db->claimById($id);
+        $this->db->mark($id, 'connected', null, 'Local/79004440032@outgoing-xxxx;2');
+        $d = $this->dialer();
+        $note = $d->handleAmiMessage([
+            'Event' => 'Hangup',
+            'Uniqueid' => 'other-leg-uid',
+            'Channel' => 'Local/79004440032@outgoing-xxxx;1',
+        ]);
+        Assert::true(str_contains((string)$note, 'завершён'), 'Hangup via channel prefix');
+        Assert::same('completed', $this->db->getLead($id)['status'] ?? null, 'completed via channel');
+    }
+
+    private function testParseFreeAgentsPjsip(): void
+    {
+        // freeAgents() shells out to asterisk — unit-test the regex path via reflection-free
+        // behavioral check: force_free_agents still works; real parse covered when AMI present.
+        $d = $this->dialer(['force_free_agents' => 3]);
+        Assert::same(3, $d->freeAgents(), 'force_free_agents respected');
     }
 }

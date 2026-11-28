@@ -74,6 +74,13 @@ final class AmdDialplan
             'dialplan add extension s,8,Hangup() into pred-bridge',
             'dialplan add extension s,9,UserEvent(PredictiveAmd,LeadID:${PREDICTIVE_LEAD_ID},Status:${AMDSTATUS},Cause:${AMDCAUSE}) into pred-bridge',
             'dialplan add extension s,10,Hangup() into pred-bridge',
+
+            // Auto-informant: Answer → play greeting → hangup (no queue)
+            'dialplan remove context pred-informant',
+            'dialplan add extension s,1,NoOp(pred-informant) into pred-informant',
+            'dialplan add extension s,2,Answer() into pred-informant',
+            'dialplan add extension s,3,Playback(hello-world) into pred-informant',
+            'dialplan add extension s,4,Hangup() into pred-informant',
         ];
 
         foreach ($cmds as $c) {
@@ -100,6 +107,11 @@ final class AmdDialplan
             . " same => n,Queue(\${PRED_QUEUE},tT)\n"
             . " same => n,Hangup()\n"
             . " same => n(machine),UserEvent(PredictiveAmd,LeadID:\${PREDICTIVE_LEAD_ID},Status:\${AMDSTATUS},Cause:\${AMDCAUSE})\n"
+            . " same => n,Hangup()\n\n"
+            . "[pred-informant]\n"
+            . "exten => s,1,NoOp(pred-informant)\n"
+            . " same => n,Answer()\n"
+            . " same => n,Playback(hello-world)\n"
             . " same => n,Hangup()\n";
         @file_put_contents($snap, $body);
         $logs[] = ['cmd' => 'snapshot', 'code' => 0, 'out' => $snap];

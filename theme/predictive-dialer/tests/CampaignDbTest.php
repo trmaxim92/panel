@@ -30,6 +30,9 @@ final class CampaignDbTest
         $this->testRequeueAndClear();
         $this->testNextDialablePrefersNewThenRetry();
         $this->testResetStuckDialing();
+        $this->testMarkPreservesChannel();
+        $this->testDuplicateBlockedWhileRetryOrConnected();
+        $this->testCountInFlight();
     }
 
     private function testNormalizePhone(): void
@@ -135,11 +138,58 @@ final class CampaignDbTest
     private function testResetStuckDialing(): void
     {
         $id = (int)$this->db->addPhoneReturnId('79001110006');
-        $this->db->claimById($id);
+        $this->db->claimById($id); // attempts=1, max=3 → should retry
         $pdo = new PDO('sqlite:' . $this->dbPath);
         $pdo->exec("UPDATE leads SET updated_at=datetime('now','-10 minutes') WHERE id=$id");
-        $n = $this->db->resetStuckDialing(60);
+        $n = $this->db->resetStuckDialing(60, 3, 1);
         Assert::true($n >= 1, 'stuck dialing reset');
-        Assert::same('noanswer', $this->db->getLead($id)['status'] ?? null, 'stuck → noanswer');
+        Assert::same('retry', $this->db->getLead($id)['status'] ?? null, 'stuck → retry when attempts remain');
+
+        $id2 = (int)$this->db->addPhoneReturnId('79001110007');
+        $this->db->claimById($id2);
+        $pdo->exec("UPDATE leads SET attempts=3, updated_at=datetime('now','-10 minutes') WHERE id=$id2");
+        $this->db->resetStuckDialing(60, 3, 1);
+        Assert::same('noanswer', $this->db->getLead($id2)['status'] ?? null, 'stuck at max → noanswer');
+    }
+
+    private function testMarkPreservesChannel(): void
+    {
+        $id = (int)$this->db->addPhoneReturnId('79001110008');
+        $this->db->claimById($id);
+        $this->db->mark($id, 'dialing', null, 'Local/79001110008@outgoing/n');
+        $this->db->mark($id, 'connected', 'AMD=HUMAN', null);
+        Assert::same(
+            'Local/79001110008@outgoing/n',
+            $this->db->getLead($id)['channel'] ?? null,
+            'null channel arg must not wipe'
+        );
+    }
+
+    private function testDuplicateBlockedWhileRetryOrConnected(): void
+    {
+        $id = (int)$this->db->addPhoneReturnId('79001110009');
+        $this->db->claimById($id);
+        $this->db->finishDialAttempt($id, 'noanswer', 'x', null, 3, 1);
+        Assert::same('retry', $this->db->getLead($id)['status'] ?? null, 'retry status');
+        Assert::same(null, $this->db->addPhoneReturnId('79001110009'), 'no dup while retry');
+
+        $id2 = (int)$this->db->addPhoneReturnId('79001110010');
+        $this->db->claimById($id2);
+        $this->db->mark($id2, 'connected', null, 'Local/x');
+        Assert::same(null, $this->db->addPhoneReturnId('79001110010'), 'no dup while connected');
+    }
+
+    private function testCountInFlight(): void
+    {
+        $dbPath = sys_get_temp_dir() . '/pd_inflight_' . bin2hex(random_bytes(3)) . '.db';
+        $db = new CampaignDb($dbPath);
+        $a = (int)$db->addPhoneReturnId('79001110011');
+        $b = (int)$db->addPhoneReturnId('79001110012');
+        $db->claimById($a);
+        $db->claimById($b);
+        $db->mark($b, 'connected', null, 'Local/b');
+        Assert::same(1, $db->countDialing(), 'one dialing');
+        Assert::same(2, $db->countInFlight(), 'dialing+connected');
+        @unlink($dbPath);
     }
 }

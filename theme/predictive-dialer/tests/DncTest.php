@@ -24,6 +24,13 @@ final class DncTest
         $db->addDnc('79001112234', 'жалоба');
         Assert::same('dnc', $db->getLead((int)$id)['status'] ?? null, 'active lead → dnc');
 
+        $idConn = $db->addPhoneReturnId('79001112239');
+        Assert::notNull($idConn, 'lead for connected DNC');
+        $db->claimById((int)$idConn);
+        $db->mark((int)$idConn, 'connected', null, 'Local/79001112239@outgoing/n');
+        $db->addDnc('79001112239', 'во время разговора');
+        Assert::same('dnc', $db->getLead((int)$idConn)['status'] ?? null, 'connected lead → dnc');
+
         $id2 = $db->addPhoneReturnId('79001112235');
         Assert::notNull($id2, 'normal lead');
         $next = $db->nextDialable();

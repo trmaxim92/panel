@@ -13,6 +13,9 @@ class AmiClient
     private string $secret;
     private bool $events;
 
+    /** @var list<array<string,string>> Events observed while waiting for Action replies. */
+    private array $eventBuffer = [];
+
     public function __construct(array $cfg, bool $events = false)
     {
         $this->host = $cfg['host'] ?? '127.0.0.1';
@@ -35,6 +38,7 @@ class AmiClient
         if ($banner === false || trim($banner) === '') {
             throw new \RuntimeException('AMI: empty banner');
         }
+        $this->eventBuffer = [];
         $resp = $this->send([
             'Action' => 'Login',
             'Username' => $this->user,
@@ -57,6 +61,7 @@ class AmiClient
             fclose($this->sock);
             $this->sock = null;
         }
+        $this->eventBuffer = [];
     }
 
     /**
@@ -86,38 +91,45 @@ class AmiClient
             stream_set_timeout($this->sock, max(1, (int)ceil(min(5, $remaining))));
             $msg = $this->readMessage();
             if ($msg === []) {
-                $meta = stream_get_meta_data($this->sock);
-                if (!empty($meta['timed_out'])) {
-                    continue;
-                }
                 continue;
             }
+            // Never drop events on an events-enabled connection — buffer for poll().
             if (isset($msg['Event'])) {
-                continue; // caller should use pollEvent for these when needed
+                $this->eventBuffer[] = $msg;
+                continue;
             }
             if (($msg['ActionID'] ?? '') === $actionId) {
                 return $msg;
             }
+            // Unrelated response (rare) — keep waiting for our ActionID.
         }
         return ['Response' => 'Error', 'Message' => 'AMI timeout'];
     }
 
     /**
      * Non-blocking-ish event/message poll.
+     * Drains the in-memory event buffer first (filled during send()).
      * @return array<string,string>|null
      */
     public function poll(float $timeoutSeconds = 0.5): ?array
     {
+        if ($this->eventBuffer !== []) {
+            return array_shift($this->eventBuffer);
+        }
         if (!$this->sock) {
             return null;
         }
-        stream_set_timeout($this->sock, 0, (int)($timeoutSeconds * 1_000_000) % 1_000_000);
-        // Also set seconds
         $sec = (int)floor($timeoutSeconds);
         $usec = (int)(($timeoutSeconds - $sec) * 1_000_000);
         stream_set_timeout($this->sock, max(0, $sec), max(1000, $usec));
         $msg = $this->readMessage();
         return $msg === [] ? null : $msg;
+    }
+
+    /** @return int how many buffered events are waiting */
+    public function bufferedEventCount(): int
+    {
+        return count($this->eventBuffer);
     }
 
     /** @return array<string,string> */

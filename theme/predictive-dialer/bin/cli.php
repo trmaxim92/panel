@@ -29,9 +29,25 @@ if (!is_file($confPath)) {
     exit(1);
 }
 $cfg = json_decode((string)file_get_contents($confPath), true, 512, JSON_THROW_ON_ERROR);
-$db = new CampaignDb($dbPath);
 
 $cmd = $argv[1] ?? 'help';
+
+// Claim the worker lock before CampaignDb/schema so the admin UI can see the pid quickly.
+if ($cmd === 'run') {
+    if (is_file($pidFile)) {
+        $old = (int)trim((string)file_get_contents($pidFile));
+        if ($old > 0 && function_exists('posix_kill') && @posix_kill($old, 0)) {
+            fwrite(STDERR, "Already running pid=$old\n");
+            exit(1);
+        }
+    }
+    if (!is_dir($dataDir)) {
+        mkdir($dataDir, 0775, true);
+    }
+    file_put_contents($pidFile, (string)getmypid());
+}
+
+$db = new CampaignDb($dbPath);
 
 function out($x): void
 {
@@ -181,14 +197,6 @@ TXT);
             }
             echo "LAB MODE on (fake customer + force_free)\n";
         }
-        if (is_file($pidFile)) {
-            $old = (int)trim((string)file_get_contents($pidFile));
-            if ($old > 0 && function_exists('posix_kill') && @posix_kill($old, 0)) {
-                fwrite(STDERR, "Already running pid=$old\n");
-                exit(1);
-            }
-        }
-        file_put_contents($pidFile, (string)getmypid());
         echo "worker start pid=" . getmypid() . " queue={$cfg['queue']}\n";
         $ami = new AmiClient($cfg['ami'], true);
         $ami->connect();
@@ -226,8 +234,7 @@ TXT);
                     $res = $dialer->tick();
                     echo date('H:i:s') . ' ' . ($res['msg'] ?? '') . "\n";
                     $lastTick = microtime(true);
-                    $msg = (string)($res['msg'] ?? '');
-                    if (strpos($msg, 'dialing') === 0) {
+                    if ((int)($res['started'] ?? 0) > 0 && $wrap > 0) {
                         usleep($wrap * 200000);
                     }
                 } else {

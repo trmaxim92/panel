@@ -19,10 +19,38 @@ class PredictiveDialerController extends BaseController
     {
         $this->ensureModuleFiles();
         $cfg = $this->loadConfig();
-        $status = $this->buildStatus($cfg);
+        try {
+            $status = $this->buildStatus($cfg);
+            $campaigns = $this->safeCampaigns();
+        } catch (\Throwable $e) {
+            $status = [
+                'leads' => [],
+                'recent' => [],
+                'free_agents' => null,
+                'ami_error' => 'DB: ' . $e->getMessage(),
+                'queue' => $cfg['queue'] ?? '',
+                'lab_mode' => !empty($cfg['lab_mode']),
+                'worker_pid' => $this->workerPid(self::MODULE_DIR . '/data/worker.pid'),
+                'max_concurrent' => $cfg['max_concurrent'] ?? 1,
+                'caller_id' => $cfg['caller_id'] ?? '',
+                'caller_name' => $cfg['caller_name'] ?? '',
+                'ring_timeout_ms' => $cfg['ring_timeout_ms'] ?? 35000,
+                'max_attempts' => $cfg['max_attempts'] ?? 3,
+                'retry_delay_minutes' => $cfg['retry_delay_minutes'] ?? 30,
+                'dial_ratio' => $cfg['dial_ratio'] ?? 1.0,
+                'amd_enabled' => !empty($cfg['amd_enabled']),
+                'campaign_paused' => !empty($cfg['campaign_paused']),
+                'dnc_count' => 0,
+                'dnc' => [],
+                'worker_log' => '',
+                'campaigns' => [],
+            ];
+            $campaigns = [];
+        }
         $this->view->cfg = $cfg;
         $this->view->status = $status;
         $this->view->queues = $this->loadQueues();
+        $this->view->campaigns = $campaigns;
         $this->view->moduleReady = is_file(self::MODULE_DIR . '/bin/cli.php');
     }
 
@@ -31,8 +59,182 @@ class PredictiveDialerController extends BaseController
         $this->ensureModuleFiles();
         $cfg = $this->loadConfig();
         $this->view->success = true;
-        $this->view->data = $this->buildStatus($cfg);
+        try {
+            $data = $this->buildStatus($cfg);
+            $data['campaigns'] = $this->safeCampaigns();
+        } catch (\Throwable $e) {
+            $data = [
+                'leads' => [],
+                'recent' => [],
+                'free_agents' => null,
+                'ami_error' => 'DB: ' . $e->getMessage(),
+                'queue' => $cfg['queue'] ?? '',
+                'worker_pid' => $this->workerPid(self::MODULE_DIR . '/data/worker.pid'),
+                'dnc_count' => 0,
+                'dnc' => [],
+                'campaigns' => [],
+            ];
+        }
+        $this->view->data = $data;
         $this->view->message = '';
+    }
+
+    public function queueMembersAction(): void
+    {
+        $this->view->success = true;
+        $queue = trim((string)$this->request->get('queue'));
+        $this->view->data = ['members' => $this->loadQueueMembers($queue)];
+        $this->view->message = '';
+    }
+
+    public function previewImportAction(): void
+    {
+        $this->view->success = false;
+        if (!$this->request->isPost()) {
+            $this->view->message = 'Метод не поддерживается';
+            return;
+        }
+        $this->ensureModuleFiles();
+        $raw = $this->readUploadedLeadsText();
+        if (trim($raw) === '') {
+            $this->view->message = 'Пустой файл (CSV/XLSX)';
+            return;
+        }
+        $res = $this->db()->importText($raw, null, true);
+        $this->view->success = true;
+        $this->view->message = "Найдено номеров: {$res['added']}, неверных: {$res['invalid']}, в стоп-листе: {$res['skipped']}";
+        $this->view->data = $res;
+    }
+
+    public function createCampaignAction(): void
+    {
+        $this->view->success = false;
+        if (!$this->request->isPost()) {
+            $this->view->message = 'Метод не поддерживается';
+            return;
+        }
+        $this->ensureModuleFiles();
+        $name = trim((string)$this->request->getPost('name'));
+        if ($name === '') {
+            $this->view->message = 'Укажите название кампании';
+            return;
+        }
+        $mode = (string)$this->request->getPost('mode');
+        $queue = trim((string)$this->request->getPost('queue'));
+        $membersRaw = (string)$this->request->getPost('members');
+        $members = json_decode($membersRaw, true);
+        if (!is_array($members)) {
+            $members = array_values(array_filter(array_map('trim', preg_split('/[\s,;]+/', $membersRaw) ?: [])));
+        }
+        $scheduleRaw = (string)$this->request->getPost('schedule');
+        $schedule = json_decode($scheduleRaw, true);
+        if (!is_array($schedule)) {
+            $schedule = \PredictiveDialerDev\CampaignDb::defaultSchedule();
+        }
+        $days = $this->request->getPost('days');
+        if (is_array($days)) {
+            $schedule['days'] = array_values(array_map('intval', $days));
+        }
+        $start = trim((string)$this->request->getPost('schedule_start'));
+        $end = trim((string)$this->request->getPost('schedule_end'));
+        if ($start !== '') {
+            $schedule['start'] = $start;
+        }
+        if ($end !== '') {
+            $schedule['end'] = $end;
+        }
+
+        $payload = [
+            'name' => $name,
+            'mode' => $mode,
+            'queue' => $queue,
+            'members' => $members,
+            'schedule' => $schedule,
+            'dial_ratio' => (float)str_replace(',', '.', (string)$this->request->getPost('dial_ratio')),
+            'max_concurrent' => (int)$this->request->getPost('max_concurrent'),
+            'max_attempts' => (int)$this->request->getPost('max_attempts'),
+            'retry_delay_minutes' => (int)$this->request->getPost('retry_delay_minutes'),
+            'ring_timeout_ms' => (int)$this->request->getPost('ring_timeout_ms'),
+            'caller_id' => preg_replace('/\D+/', '', (string)$this->request->getPost('caller_id')) ?? '',
+            'caller_name' => trim((string)$this->request->getPost('caller_name')),
+            'amd_enabled' => (string)$this->request->getPost('amd_enabled') === '1' || $mode === 'robot',
+            'status' => 'ready',
+        ];
+        try {
+            $id = $this->db()->createCampaign($payload);
+            $raw = $this->readUploadedLeadsText();
+            $import = ['added' => 0, 'skipped' => 0, 'invalid' => 0];
+            if (trim($raw) !== '') {
+                $import = $this->db()->importText($raw, $id, false);
+            }
+            if ($payload['amd_enabled'] || $mode === 'robot' || $mode === 'informant') {
+                $this->requireDialer();
+                \PredictiveDialerDev\AmdDialplan::install();
+            }
+            // Sync global queue default to this campaign for worker AMI checks
+            $cfg = $this->loadConfig();
+            if ($queue !== '') {
+                $cfg['queue'] = $queue;
+                $this->saveConfig($cfg);
+            }
+            $this->view->success = true;
+            $this->view->message = "Кампания «{$name}» создана, номеров: {$import['added']}";
+            $this->view->data = [
+                'id' => $id,
+                'import' => $import,
+                'campaigns' => $this->safeCampaigns(),
+                'status' => $this->buildStatus($this->loadConfig()),
+            ];
+        } catch (\Throwable $e) {
+            $this->view->message = 'Ошибка создания: ' . $e->getMessage();
+        }
+    }
+
+    public function setCampaignStatusAction(): void
+    {
+        $this->view->success = false;
+        if (!$this->request->isPost()) {
+            $this->view->message = 'Метод не поддерживается';
+            return;
+        }
+        $this->ensureModuleFiles();
+        $id = (int)$this->request->getPost('id');
+        $status = trim((string)$this->request->getPost('status'));
+        $ok = $this->db()->setCampaignStatus($id, $status);
+        if ($ok && $status === 'running') {
+            $camp = $this->db()->getCampaign($id);
+            if ($camp && !empty($camp['queue'])) {
+                $cfg = $this->loadConfig();
+                $cfg['queue'] = (string)$camp['queue'];
+                $cfg['campaign_paused'] = false;
+                $this->saveConfig($cfg);
+            }
+            // auto-start worker if not running
+            if (!$this->workerPid(self::MODULE_DIR . '/data/worker.pid')) {
+                $this->spawnWorker(false);
+            }
+        }
+        $this->view->success = $ok;
+        $this->view->message = $ok ? 'Статус обновлён' : 'Кампания не найдена';
+        $this->view->data = [
+            'campaigns' => $this->safeCampaigns(),
+            'status' => $this->buildStatus($this->loadConfig()),
+        ];
+    }
+
+    public function deleteCampaignAction(): void
+    {
+        $this->view->success = false;
+        if (!$this->request->isPost()) {
+            $this->view->message = 'Метод не поддерживается';
+            return;
+        }
+        $this->ensureModuleFiles();
+        $id = (int)$this->request->getPost('id');
+        $ok = $this->db()->deleteCampaign($id);
+        $this->view->success = $ok;
+        $this->view->message = $ok ? 'Кампания удалена' : 'Не найдена';
+        $this->view->data = ['campaigns' => $this->safeCampaigns()];
     }
 
     public function addAction(): void
@@ -104,20 +306,44 @@ class PredictiveDialerController extends BaseController
         $reason = trim((string)$this->request->getPost('reason')) ?: 'ручной стоп-лист';
         $added = 0;
         $invalid = 0;
+        $hung = 0;
+        $cfg = $this->loadConfig();
         foreach (preg_split('/[\s,;]+/', $raw) ?: [] as $p) {
             $p = trim((string)$p);
             if ($p === '') {
                 continue;
             }
-            if ($this->db()->addDnc($p, $reason)) {
-                $added++;
-            } else {
-                $invalid++;
+            try {
+                $this->requireDialer();
+                $ami = new \PredictiveDialerDev\AmiClient($cfg['ami'] ?? []);
+                $ami->connect();
+                $dialer = new \PredictiveDialerDev\Dialer($cfg, $this->db(), $ami);
+                $res = $dialer->enforceDnc($p, $reason);
+                $ami->disconnect();
+                if (!empty($res['ok'])) {
+                    $added++;
+                    $hung += count($res['hungup'] ?? []);
+                } else {
+                    $invalid++;
+                }
+            } catch (\Throwable $e) {
+                if ($this->db()->addDnc($p, $reason)) {
+                    $added++;
+                } else {
+                    $invalid++;
+                }
             }
         }
         $this->view->success = true;
-        $this->view->message = "В стоп-лист: {$added}" . ($invalid ? ", ошибок: {$invalid}" : '');
-        $this->view->data = ['status' => $this->buildStatus($this->loadConfig())];
+        $msg = "В стоп-лист: {$added}";
+        if ($hung > 0) {
+            $msg .= ", снято звонков: {$hung}";
+        }
+        if ($invalid) {
+            $msg .= ", ошибок: {$invalid}";
+        }
+        $this->view->message = $msg;
+        $this->view->data = ['status' => $this->buildStatus($cfg)];
     }
 
     public function importDncAction(): void
@@ -304,19 +530,11 @@ class PredictiveDialerController extends BaseController
             return;
         }
         $lab = (string)$this->request->getPost('lab') === '1';
-        $cli = escapeshellarg(self::MODULE_DIR . '/bin/cli.php');
-        $args = 'run' . ($lab ? ' --lab' : '');
-        $cmd = sprintf(
-            'nohup php %s %s >> %s 2>&1 & echo $!',
-            $cli,
-            $args,
-            escapeshellarg($logFile)
-        );
-        shell_exec($cmd);
-        usleep(400000);
-        $pid = $this->workerPid($pidFile);
+        $pid = $this->spawnWorker($lab);
         if (!$pid) {
-            $this->view->message = 'Не удалось запустить воркер (проверьте data/worker.log)';
+            $tail = $this->tailLog($logFile, 12);
+            $this->view->message = 'Не удалось запустить воркер'
+                . ($tail !== '' ? (': ' . preg_replace('/\s+/', ' ', $tail)) : ' (проверьте data/worker.log)');
             return;
         }
         $this->view->success = true;
@@ -350,10 +568,15 @@ class PredictiveDialerController extends BaseController
             return;
         }
         $this->ensureModuleFiles();
-        $n = $this->db()->resetStuckDialing(30);
+        $cfg = $this->loadConfig();
+        $n = $this->db()->resetStuckDialing(
+            30,
+            (int)($cfg['max_attempts'] ?? 3),
+            (int)($cfg['retry_delay_minutes'] ?? 30)
+        );
         $this->view->success = true;
         $this->view->message = "Сброшено зависших: {$n}";
-        $this->view->data = ['reset' => $n, 'status' => $this->buildStatus($this->loadConfig())];
+        $this->view->data = ['reset' => $n, 'status' => $this->buildStatus($cfg)];
     }
 
     public function requeueAction(): void
@@ -423,7 +646,117 @@ class PredictiveDialerController extends BaseController
             'dnc_count' => $db->countDnc(),
             'dnc' => $db->listDnc(30),
             'worker_log' => $this->tailLog(self::MODULE_DIR . '/data/worker.log', 40),
+            'campaigns' => $this->safeCampaigns(),
         ];
+    }
+
+    /** @return list<array<string,mixed>> */
+    private function safeCampaigns(): array
+    {
+        try {
+            return $this->db()->listCampaigns();
+        } catch (\Throwable $e) {
+            return [];
+        }
+    }
+
+    /** @return list<array{extension:string,name:string}> */
+    private function loadQueueMembers(string $queueUniqid): array
+    {
+        $out = [];
+        if ($queueUniqid === '') {
+            return $out;
+        }
+        try {
+            $pdo = new \PDO('sqlite:/cf/conf/mikopbx.db');
+            $st = $pdo->prepare(
+                "SELECT m.extension,
+                        COALESCE(e.callerid, m.extension) AS name
+                 FROM m_CallQueueMembers m
+                 LEFT JOIN m_Extensions e ON e.number = m.extension
+                 WHERE m.queue = :q
+                 ORDER BY m.priority, m.extension"
+            );
+            $st->execute([':q' => $queueUniqid]);
+            foreach ($st->fetchAll(\PDO::FETCH_ASSOC) as $r) {
+                $out[] = [
+                    'extension' => (string)$r['extension'],
+                    'name' => (string)($r['name'] ?: $r['extension']),
+                ];
+            }
+        } catch (\Throwable $e) {
+        }
+        return $out;
+    }
+
+    private function readUploadedLeadsText(): string
+    {
+        $raw = '';
+        if ($this->request->hasFiles()) {
+            foreach ($this->request->getUploadedFiles() as $file) {
+                if ($file->getError() !== UPLOAD_ERR_OK) {
+                    continue;
+                }
+                $tmp = $file->getTempName();
+                $name = strtolower((string)$file->getName());
+                if (str_ends_with($name, '.xlsx') || str_ends_with($name, '.xls')) {
+                    $this->requireDialer();
+                    $raw .= \PredictiveDialerDev\SimpleXlsx::toCsvText($tmp) . "\n";
+                } else {
+                    $raw .= (string)file_get_contents($tmp) . "\n";
+                }
+            }
+        }
+        if ($raw === '') {
+            $raw = (string)$this->request->getPost('csv');
+        }
+        // Strip UTF-8 BOM
+        if (str_starts_with($raw, "\xEF\xBB\xBF")) {
+            $raw = substr($raw, 3);
+        }
+        return $raw;
+    }
+
+    private function spawnWorker(bool $lab): ?int
+    {
+        $pidFile = self::MODULE_DIR . '/data/worker.pid';
+        $logFile = self::MODULE_DIR . '/data/worker.log';
+        if ($this->workerPid($pidFile)) {
+            return $this->workerPid($pidFile);
+        }
+        $cli = escapeshellarg(self::MODULE_DIR . '/bin/cli.php');
+        $args = 'run' . ($lab ? ' --lab' : '');
+        $cmd = sprintf(
+            'nohup php %s %s >> %s 2>&1 & echo $!',
+            $cli,
+            $args,
+            escapeshellarg($logFile)
+        );
+        $shellPid = (int)trim((string)shell_exec($cmd));
+        // cli.php writes pid after bootstrap; wait longer than schema/AMI connect.
+        $deadline = microtime(true) + 5.0;
+        do {
+            $pid = $this->workerPid($pidFile);
+            if ($pid) {
+                return $pid;
+            }
+            if ($shellPid > 0 && function_exists('posix_kill') && @posix_kill($shellPid, 0)) {
+                // Process lives but pidfile not ready yet — keep waiting.
+            } elseif ($shellPid > 0 && microtime(true) > $deadline - 0.5) {
+                break;
+            }
+            usleep(150000);
+        } while (microtime(true) < $deadline);
+
+        $pid = $this->workerPid($pidFile);
+        if ($pid) {
+            return $pid;
+        }
+        if ($shellPid > 0 && function_exists('posix_kill') && @posix_kill($shellPid, 0)) {
+            @file_put_contents($pidFile, (string)$shellPid);
+            return $shellPid;
+        }
+        return null;
     }
 
     private function tailLog(string $path, int $lines): string
@@ -495,6 +828,7 @@ class PredictiveDialerController extends BaseController
     {
         require_once self::MODULE_DIR . '/src/AmiClient.php';
         require_once self::MODULE_DIR . '/src/CampaignDb.php';
+        require_once self::MODULE_DIR . '/src/SimpleXlsx.php';
         require_once self::MODULE_DIR . '/src/AmdDialplan.php';
         require_once self::MODULE_DIR . '/src/Dialer.php';
         require_once self::MODULE_DIR . '/src/LabHarness.php';
@@ -557,6 +891,22 @@ class PredictiveDialerController extends BaseController
             @mkdir($dir . '/src', 0775, true);
             @mkdir($dir . '/sql', 0775, true);
             @mkdir($dir . '/data', 0775, true);
+        }
+        // php-fpm (www) must own data/ — root CLI deploys leave campaign.db readonly for the UI.
+        @chmod($dir . '/data', 0775);
+        foreach (glob($dir . '/data/*') ?: [] as $f) {
+            @chmod($f, 0664);
+        }
+        if (function_exists('posix_getpwnam')) {
+            $www = @posix_getpwnam('www');
+            if (is_array($www) && isset($www['uid'], $www['gid'])) {
+                @chown($dir . '/data', (int)$www['uid']);
+                @chgrp($dir . '/data', (int)$www['gid']);
+                foreach (glob($dir . '/data/*') ?: [] as $f) {
+                    @chown($f, (int)$www['uid']);
+                    @chgrp($f, (int)$www['gid']);
+                }
+            }
         }
         if (!is_file($dir . '/conf.json')) {
             $this->saveConfig($this->loadConfig());

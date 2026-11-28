@@ -76,6 +76,28 @@ fi
 if [ -f "$THEME/ops/tune-asterisk-logger.sh" ]; then
   bash "$THEME/ops/tune-asterisk-logger.sh" || true
 fi
+# Prefer IP match for provider inbound (fixes Plusofon InvalidAccountID drops)
+if [ -f "$THEME/ops/fix-pjsip-identify-order.sh" ]; then
+  echo "== fix PJSIP endpoint identify order =="
+  bash "$THEME/ops/fix-pjsip-identify-order.sh" || true
+fi
+# One identify per shared Plusofon SBC IP set (Support+Sales etc.)
+if [ -f "$THEME/ops/patch-sipconf-shared-identify.py" ]; then
+  echo "== patch SIPConf shared-provider identify =="
+  docker cp "$THEME/ops/patch-sipconf-shared-identify.py" "$CONTAINER:/tmp/patch-sipconf-shared-identify.py"
+  docker exec "$CONTAINER" python3 /tmp/patch-sipconf-shared-identify.py \
+    /usr/www/src/Core/Asterisk/Configs/SIPConf.php \
+    /offload/rootfs/usr/www/src/Core/Asterisk/Configs/SIPConf.php || true
+  docker exec "$CONTAINER" php -r 'if (function_exists("opcache_reset")) { opcache_reset(); }' >/dev/null 2>&1 || true
+fi
+if [ -f "$THEME/ops/fix-plusofon-identify.sh" ]; then
+  bash "$THEME/ops/fix-plusofon-identify.sh" || true
+fi
+# Media/NAT: survive container recreate (private SDP / Strict RTP / keepalive)
+if [ -f "$THEME/ops/fix-media-nat.sh" ]; then
+  echo "== fix media/NAT (Strict RTP, external IP, alaw/ulaw) =="
+  bash "$THEME/ops/fix-media-nat.sh" || true
+fi
 
 # Predictive dialer runtime module (PHP worker + AMD conf)
 PD_SRC="$THEME/predictive-dialer"
@@ -100,6 +122,8 @@ if [ -d "$PD_SRC/src" ] && [ -f "$PD_SRC/bin/cli.php" ]; then
   if [ -d "$PD_SRC/tests" ]; then
     docker cp "$PD_SRC/tests/." "$CONTAINER:$PD_DEST/tests/"
   fi
+  # php-fpm (www) must write campaign.db / worker.pid — root docker cp leaves them readonly for UI
+  docker exec "$CONTAINER" sh -c "chown -R www:www '$PD_DEST/data' 2>/dev/null || true; chmod 775 '$PD_DEST/data' 2>/dev/null || true; chmod 664 '$PD_DEST/data'/* 2>/dev/null || true"
   docker exec "$CONTAINER" php "$PD_DEST/bin/cli.php" status >/dev/null 2>&1 || true
 fi
 

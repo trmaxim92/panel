@@ -21,33 +21,51 @@ final class Dialer
         if (!empty($this->cfg['force_free_agents'])) {
             return max(1, (int)$this->cfg['force_free_agents']);
         }
-        $queue = $this->cfg['queue'];
+        $queue = preg_replace('/[^\w\-]/', '', (string)$this->cfg['queue']) ?? '';
+        if ($queue === '') {
+            return 0;
+        }
         $out = [];
         exec('asterisk -rx ' . escapeshellarg("queue show $queue") . ' 2>/dev/null', $out);
         $text = implode("\n", $out);
         $text = preg_replace('/\x1B\[[0-9;]*[a-zA-Z]/', '', $text) ?? $text;
         $free = 0;
+        $inMembers = false;
         foreach (preg_split("/\r\n|\n|\r/", $text) as $line) {
-            if (stripos($line, '(Local/') === false && stripos($line, 'Local/s@pred-lab-agent') === false) {
+            if (stripos($line, 'Members:') !== false) {
+                $inMembers = true;
+                continue;
+            }
+            if ($inMembers && (stripos($line, 'Callers:') !== false || stripos($line, 'No Callers') !== false)) {
+                break;
+            }
+            if (!$inMembers) {
+                // Fallback: still count free members if "Members:" header missing
+                if (!preg_match('/\((Not in use|Waiting)\)/i', $line)) {
+                    continue;
+                }
+            } elseif (!preg_match('/\((Not in use|Waiting)\)/i', $line)) {
                 continue;
             }
             if (stripos($line, 'paused') !== false) {
                 continue;
             }
-            if (preg_match('/\(Unavailable\)|\(In use\)|\(Busy\)|\(Ringing\)/i', $line)) {
+            if (preg_match('/\(Unavailable\)|\(In use\)|\(Busy\)|\(Ringing\)|\(Invalid\)/i', $line)) {
                 continue;
             }
-            if (preg_match('/\(Not in use\)|\(Waiting\)/i', $line)) {
-                $free++;
+            // Skip numbered caller rows like "1. SIP/..."
+            if (preg_match('/^\s*\d+\.\s+/', $line)) {
+                continue;
             }
+            $free++;
         }
         return $free;
     }
 
     /** How many new originates we may start this tick. */
-    public function availableSlots(): int
+    public function availableSlots(?int $campaignId = null): int
     {
-        $dialing = $this->db->countDialing();
+        $inFlight = $this->db->countInFlight($campaignId);
         $maxAbs = max(1, (int)($this->cfg['max_concurrent'] ?? 1));
         $free = $this->freeAgents();
         if ($free <= 0) {
@@ -57,36 +75,94 @@ final class Dialer
         if ($ratio < 1.0) {
             $ratio = 1.0;
         }
-        // predictive: ceil(free * ratio), progressive when ratio=1
+        if ($ratio > 5.0) {
+            $ratio = 5.0;
+        }
         $target = (int)ceil($free * $ratio);
         $target = min($target, $maxAbs);
-        return max(0, $target - $dialing);
+        return max(0, $target - $inFlight);
     }
 
     public function tick(): array
     {
         if (!empty($this->cfg['campaign_paused'])) {
-            return ['ok' => true, 'msg' => 'кампания на паузе'];
+            return ['ok' => true, 'msg' => 'кампания на паузе', 'started' => 0];
         }
-        $this->db->resetStuckDialing((int)($this->cfg['stuck_seconds'] ?? 90));
+        $this->db->resetStuckDialing(
+            (int)($this->cfg['stuck_seconds'] ?? 90),
+            (int)($this->cfg['max_attempts'] ?? 3),
+            (int)($this->cfg['retry_delay_minutes'] ?? 30)
+        );
 
-        $slots = $this->availableSlots();
+        $campaigns = $this->db->listRunnableCampaigns();
+        if ($campaigns !== []) {
+            $started = 0;
+            $msgs = [];
+            $baseCfg = $this->cfg;
+            foreach ($campaigns as $camp) {
+                $this->cfg = $this->cfgFromCampaign($baseCfg, $camp);
+                $part = $this->tickOneCampaign((int)$camp['id']);
+                $started += (int)($part['started'] ?? 0);
+                if (!empty($part['msg']) && (int)($part['started'] ?? 0) > 0) {
+                    $msgs[] = '#' . $camp['id'] . ' ' . $part['msg'];
+                }
+            }
+            $this->cfg = $baseCfg;
+            if ($started === 0) {
+                return ['ok' => true, 'msg' => 'нет работы по активным кампаниям', 'started' => 0];
+            }
+            return [
+                'ok' => true,
+                'msg' => "запущено $started: " . implode('; ', $msgs),
+                'started' => $started,
+            ];
+        }
+
+        // Legacy single-pool (no running campaigns table rows)
+        return $this->tickOneCampaign(null);
+    }
+
+    /** @param array<string,mixed> $base @param array<string,mixed> $camp */
+    private function cfgFromCampaign(array $base, array $camp): array
+    {
+        $cfg = $base;
+        $cfg['queue'] = (string)($camp['queue'] ?: ($base['queue'] ?? ''));
+        $cfg['dial_ratio'] = (float)($camp['dial_ratio'] ?? 1.0);
+        $cfg['max_concurrent'] = (int)($camp['max_concurrent'] ?? 3);
+        $cfg['max_attempts'] = (int)($camp['max_attempts'] ?? 3);
+        $cfg['retry_delay_minutes'] = (int)($camp['retry_delay_minutes'] ?? 30);
+        $cfg['ring_timeout_ms'] = (int)($camp['ring_timeout_ms'] ?? 35000);
+        if (!empty($camp['caller_id'])) {
+            $cfg['caller_id'] = (string)$camp['caller_id'];
+        }
+        if (!empty($camp['caller_name'])) {
+            $cfg['caller_name'] = (string)$camp['caller_name'];
+        }
+        $mode = CampaignDb::normalizeMode((string)($camp['mode'] ?? 'manager'));
+        $cfg['campaign_mode'] = $mode;
+        $cfg['amd_enabled'] = !empty($camp['amd_enabled']) || $mode === 'robot';
+        return $cfg;
+    }
+
+    private function tickOneCampaign(?int $campaignId): array
+    {
+        $slots = $this->availableSlots($campaignId);
         if ($slots <= 0) {
             $free = $this->freeAgents();
             if ($free <= 0) {
-                return ['ok' => true, 'msg' => 'нет свободных агентов'];
+                return ['ok' => true, 'msg' => 'нет свободных агентов', 'started' => 0];
             }
-            return ['ok' => true, 'msg' => 'слоты заняты (набор / лимит)'];
+            return ['ok' => true, 'msg' => 'слоты заняты (набор / лимит)', 'started' => 0];
         }
 
         $started = 0;
         $msgs = [];
         $channelOverride = !empty($this->cfg['lab_mode']) ? LabHarness::customerChannel() : null;
         for ($i = 0; $i < $slots; $i++) {
-            $lead = $this->db->nextDialable();
+            $lead = $this->db->nextDialable($campaignId);
             if (!$lead) {
                 if ($started === 0) {
-                    return ['ok' => true, 'msg' => 'очередь номеров пуста'];
+                    return ['ok' => true, 'msg' => 'очередь номеров пуста', 'started' => 0];
                 }
                 break;
             }
@@ -111,13 +187,19 @@ final class Dialer
         $phone = $lead['phone'];
         $ctx = $this->cfg['outgoing_context'] ?? 'outgoing';
         $channel = $channelOverride ?: ('Local/' . $phone . '@' . $ctx . '/n');
-        $cidNum = $this->cfg['caller_id'] ?? $phone;
-        $cidName = $this->cfg['caller_name'] ?? 'Продажи';
-        $queue = $this->cfg['queue'];
+        $cidNum = preg_replace('/\D+/', '', (string)($this->cfg['caller_id'] ?? $phone)) ?: $phone;
+        $cidName = preg_replace('/[\r\n"]+/', '', (string)($this->cfg['caller_name'] ?? 'Продажи')) ?: 'Predictive';
+        $queue = preg_replace('/[^\w\-]/', '', (string)$this->cfg['queue']) ?? '';
         $timeout = (int)($this->cfg['ring_timeout_ms'] ?? 35000);
         $actionId = 'pred-' . $id . '-' . bin2hex(random_bytes(3));
-        $useAmd = !empty($this->cfg['amd_enabled']);
-        $bridgeCtx = $useAmd ? 'pred-bridge' : 'pred-bridge-direct';
+        $mode = CampaignDb::normalizeMode((string)($this->cfg['campaign_mode'] ?? 'manager'));
+        $useAmd = !empty($this->cfg['amd_enabled']) || $mode === 'robot';
+        if ($mode === 'informant') {
+            $bridgeCtx = 'pred-informant';
+            $useAmd = false;
+        } else {
+            $bridgeCtx = $useAmd ? 'pred-bridge' : 'pred-bridge-direct';
+        }
 
         // Ensure bridge dialplan exists (skip in unit tests)
         static $dialplanReady = false;
@@ -140,12 +222,24 @@ final class Dialer
             'Account' => 'predictive',
         ], 8.0);
 
+        $err = (string)($resp['Message'] ?? '');
         if (($resp['Response'] ?? '') !== 'Success') {
-            $err = $resp['Message'] ?? json_encode($resp);
+            // Transport timeout: Asterisk may still have queued the call — keep dialing.
+            if (stripos($err, 'AMI timeout') !== false) {
+                $this->db->mark($id, 'dialing', 'AMI timeout — ждём события', $channel);
+                $this->db->setMeta($id, $actionId);
+                return [
+                    'ok' => true,
+                    'msg' => "набор $phone (AMI timeout, ждём события)",
+                    'lead' => $lead,
+                    'action_id' => $actionId,
+                    'uncertain' => true,
+                ];
+            }
             $final = $this->db->finishDialAttempt(
                 $id,
                 'failed',
-                $err,
+                $err !== '' ? $err : json_encode($resp),
                 $channel,
                 (int)($this->cfg['max_attempts'] ?? 3),
                 (int)($this->cfg['retry_delay_minutes'] ?? 30)
@@ -174,10 +268,14 @@ final class Dialer
                 return null;
             }
             if ($status === 'HUMAN') {
+                // Preserve channel (null must not wipe)
                 $this->db->mark($leadId, 'connected', 'AMD=HUMAN', null);
                 return "лид $leadId человек (AMD)";
             }
-            // MACHINE / NOTSURE / etc → treat as amd, schedule retry
+            $cur = $this->db->getLead($leadId);
+            if ($cur && !in_array($cur['status'], ['dialing', 'connected'], true)) {
+                return null;
+            }
             $final = $this->db->finishDialAttempt(
                 $leadId,
                 'amd',
@@ -203,12 +301,33 @@ final class Dialer
             $resp = $msg['Response'] ?? '';
             $reason = $msg['Reason'] ?? '';
             if (strcasecmp($resp, 'Success') === 0) {
-                // answered — AMD/Queue path continues; mark connected unless already amd/completed
+                $cur = $this->db->getLead($leadId);
+                if (!$cur || !in_array($cur['status'], ['dialing', 'connected'], true)) {
+                    // Late Success after AMD/terminal — only refresh ids, do not reopen.
+                    if (!empty($msg['Uniqueid'])) {
+                        $this->db->setUniqueId(
+                            $leadId,
+                            (string)$msg['Uniqueid'],
+                            $msg['Channel'] ?? null,
+                            $msg['Linkedid'] ?? null
+                        );
+                    }
+                    return null;
+                }
                 $this->db->mark($leadId, 'connected', "reason=$reason", $msg['Channel'] ?? null);
                 if (!empty($msg['Uniqueid'])) {
-                    $this->db->setUniqueId($leadId, (string)$msg['Uniqueid'], $msg['Channel'] ?? null);
+                    $this->db->setUniqueId(
+                        $leadId,
+                        (string)$msg['Uniqueid'],
+                        $msg['Channel'] ?? null,
+                        $msg['Linkedid'] ?? null
+                    );
                 }
                 return "лид $leadId ответил";
+            }
+            $cur = $this->db->getLead($leadId);
+            if ($cur && !in_array($cur['status'], ['dialing', 'connected'], true)) {
+                return null;
             }
             $err = "OriginateResponse $resp reason=$reason";
             $status = in_array($reason, ['3', '5', '8'], true) ? 'noanswer' : 'failed';
@@ -223,24 +342,84 @@ final class Dialer
             return "лид $leadId → $final";
         }
         if ($event === 'Hangup') {
-            $uid = $msg['Uniqueid'] ?? '';
-            if ($uid === '') {
-                return null;
+            $uid = (string)($msg['Uniqueid'] ?? '');
+            $linked = (string)($msg['Linkedid'] ?? '');
+            $channel = (string)($msg['Channel'] ?? '');
+            $id = null;
+            if ($uid !== '') {
+                $id = $this->db->markCompletedByUniqueId($uid);
             }
-            $id = $this->db->markCompletedByUniqueId($uid);
+            if ($id === null && $linked !== '' && $linked !== $uid) {
+                $id = $this->db->markCompletedByUniqueId($linked);
+            }
+            if ($id === null && $channel !== '') {
+                $id = $this->db->markCompletedByChannel($channel);
+            }
             return $id ? "лид $id завершён" : null;
+        }
+        if ($event === 'QueueCallerAbandon') {
+            $uid = (string)($msg['Uniqueid'] ?? '');
+            $linked = (string)($msg['Linkedid'] ?? '');
+            $id = null;
+            if ($uid !== '') {
+                $id = $this->db->markCompletedByUniqueId($uid);
+            }
+            if ($id === null && $linked !== '') {
+                $id = $this->db->markCompletedByUniqueId($linked);
+            }
+            return $id ? "лид $id покинул очередь" : null;
         }
         if ($event === 'AgentConnect' || $event === 'QueueMemberConnected') {
             $uid = $msg['Uniqueid'] ?? '';
+            $linked = $msg['Linkedid'] ?? '';
             $member = $msg['MemberName'] ?? $msg['Interface'] ?? '';
+            $id = null;
             if ($uid !== '') {
-                $id = $this->db->findIdByUniqueId($uid);
-                if ($id && preg_match('/(\d{3,4})/', (string)$member, $m)) {
-                    $this->db->setAgent($id, $m[1]);
-                }
+                $id = $this->db->findIdByUniqueId((string)$uid);
+            }
+            if ($id === null && $linked !== '') {
+                $id = $this->db->findIdByUniqueId((string)$linked);
+            }
+            if ($id && preg_match('/(\d{2,6})/', (string)$member, $m)) {
+                $this->db->setAgent($id, $m[1]);
             }
         }
         return null;
+    }
+
+    /** Hang up in-flight channels for a phone after DNC. */
+    public function enforceDnc(string $phone, ?string $reason = null): array
+    {
+        $inflight = $this->db->listInflightByPhone($phone);
+        $ok = $this->db->addDnc($phone, $reason);
+        $hung = [];
+        foreach ($inflight as $row) {
+            $ch = (string)($row['channel'] ?? '');
+            if ($ch === '') {
+                continue;
+            }
+            if ($this->hangupChannel($ch)) {
+                $hung[] = $ch;
+            }
+        }
+        return ['ok' => $ok, 'hungup' => $hung, 'inflight' => count($inflight)];
+    }
+
+    public function hangupChannel(string $channel): bool
+    {
+        $channel = trim($channel);
+        if ($channel === '') {
+            return false;
+        }
+        try {
+            $resp = $this->ami->send([
+                'Action' => 'Hangup',
+                'Channel' => $channel,
+            ], 3.0);
+            return ($resp['Response'] ?? '') === 'Success';
+        } catch (\Throwable $e) {
+            return false;
+        }
     }
 
     public function testInternal(string $ext): array
@@ -251,7 +430,7 @@ final class Dialer
         }
         AmdDialplan::install();
         $channel = 'Local/' . $ext . '@internal/n';
-        $queue = $this->cfg['queue'];
+        $queue = preg_replace('/[^\w\-]/', '', (string)$this->cfg['queue']) ?? '';
         $resp = $this->ami->send([
             'Action' => 'Originate',
             'Channel' => $channel,
@@ -285,7 +464,6 @@ final class Dialer
         if (!$lead) {
             return ['ok' => false, 'msg' => 'could not claim lead'];
         }
-        // Lab: skip AMD (fake answer is silence-ish), go direct to queue
         $prev = $this->cfg['amd_enabled'] ?? false;
         $this->cfg['amd_enabled'] = false;
         $res = $this->originateLeadAsync($lead, LabHarness::customerChannel());
