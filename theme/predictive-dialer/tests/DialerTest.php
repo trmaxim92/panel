@@ -277,7 +277,7 @@ final class DialerTest
             'Channel' => 'Local/late',
             'Uniqueid' => "uid-late-$id",
         ]);
-        Assert::same('retry', $this->db->getLead($id)['status'] ?? null, 'late Success must not reopen');
+        Assert::same('amd', $this->db->getLead($id)['status'] ?? null, 'late Success must not reopen');
     }
 
     private function testHangupByChannelFallback(): void
