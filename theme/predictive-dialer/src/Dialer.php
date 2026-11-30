@@ -499,13 +499,14 @@ final class Dialer
                 return null;
             }
             $cur = $this->db->getLead($id);
-            if (!$this->isCustomerDialLeg($channel)) {
-                return null;
-            }
             if ($cur && !in_array((string)$cur['status'], ['dialing', 'connected'], true)) {
                 return null;
             }
             if ($cur && empty($cur['agent_ext'])) {
+                // Operator Local/204@internal ;2 shares linkedid and must not end the attempt.
+                if (!$this->isCustomerDialLeg($channel)) {
+                    return null;
+                }
                 [$maxAttempts, $retryDelay] = $this->attemptLimits($id);
                 $final = $this->db->finishDialAttempt(
                     $id,
