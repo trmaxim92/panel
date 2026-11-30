@@ -48,6 +48,7 @@ OOM_FALLBACK_MODEL = os.environ.get("WHISPER_OOM_FALLBACK_MODEL", "tiny")
 _jobs: dict[str, dict[str, Any]] = {}
 _jobs_lock = threading.Lock()
 _work_q: queue.Queue[str] = queue.Queue(maxsize=32)
+_SPOOL = Path(os.environ.get("WHISPER_SPOOL", str(Path(__file__).resolve().parent / "jobs")))
 _model_cache: dict[str, Any] = {}
 _model_lock = threading.Lock()
 
@@ -165,10 +166,7 @@ def _transcribe_audio(
     if peak < 1e-4:
         return [], None
     # Telephony RU: stronger beam + prompt cuts slurred fragments like «лебля»/«самозанит».
-    initial_prompt = (
-        "Разговор по телефону на русском. Клиент и менеджер. "
-        "Яндекс, такси, парк, самозанятый, сервер, запись звонков, интернет."
-    )
+    initial_prompt = "Телефонный разговор на русском языке."
     segments_iter, info = model.transcribe(
         audio,
         language=language,
@@ -181,7 +179,7 @@ def _transcribe_audio(
         best_of=5,
         patience=1.0,
         temperature=0.0,
-        condition_on_previous_text=True,
+        condition_on_previous_text=False,
         initial_prompt=initial_prompt,
         word_timestamps=True,
         compression_ratio_threshold=2.4,
@@ -409,6 +407,7 @@ def _worker() -> None:
                 continue
             job["status"] = "running"
             job["started_at"] = time.time()
+            _persist(job_id, job)
             path = job["path"]
             language = job["language"]
             model_name = job["model"]
@@ -433,6 +432,7 @@ def _worker() -> None:
                         job["status"] = "failed"
                         job["error"] = f"timeout after {JOB_TIMEOUT_SEC}s"
                         job["finished_at"] = time.time()
+                        _persist(job_id, job)
                 _log(f"job {job_id} timed out after {JOB_TIMEOUT_SEC}s")
             elif "error" in error_box:
                 with _jobs_lock:
@@ -441,6 +441,7 @@ def _worker() -> None:
                         job["status"] = "failed"
                         job["error"] = error_box["error"]
                         job["finished_at"] = time.time()
+                        _persist(job_id, job)
                 _log(f"job {job_id} failed: {error_box['error']}\n{error_box.get('trace', '')}")
             else:
                 result = result_box["result"]
@@ -450,10 +451,55 @@ def _worker() -> None:
                         job["status"] = "completed"
                         job["result"] = result
                         job["finished_at"] = time.time()
+                        _persist(job_id, job)
                 _log(f"job {job_id} completed chunks={len(result.get('chunks', []))}")
         finally:
             _work_q.task_done()
             _gc_jobs()
+
+
+def _persist(job_id: str, job: dict[str, Any]) -> None:
+    try:
+        _SPOOL.mkdir(parents=True, exist_ok=True)
+        dest = _SPOOL / f"{job_id}.json"
+        tmp = dest.with_suffix(".tmp")
+        tmp.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(dest)
+    except Exception as exc:  # noqa: BLE001
+        _log(f"persist {job_id} failed: {exc}")
+
+
+def _drop_persisted(job_id: str) -> None:
+    try:
+        (_SPOOL / f"{job_id}.json").unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _load_persisted() -> None:
+    if not _SPOOL.is_dir():
+        return
+    now = time.time()
+    for path in _SPOOL.glob("*.json"):
+        try:
+            job = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(job, dict):
+            continue
+        finished = job.get("finished_at")
+        if finished and now - float(finished) > JOB_TTL_SEC:
+            path.unlink(missing_ok=True)
+            continue
+        job_id = path.stem
+        if job.get("status") == "running":
+            job["status"] = "queued"
+        _jobs[job_id] = job
+        if job.get("status") == "queued":
+            try:
+                _work_q.put_nowait(job_id)
+            except queue.Full:
+                _log(f"restore queue full, left {job_id} on disk")
 
 
 def _gc_jobs() -> None:
@@ -466,6 +512,7 @@ def _gc_jobs() -> None:
         ]
         for jid in dead:
             del _jobs[jid]
+            _drop_persisted(jid)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -544,17 +591,20 @@ class Handler(BaseHTTPRequestHandler):
                 "model": model,
                 "created_at": time.time(),
             }
+            _persist(job_id, _jobs[job_id])
         try:
             _work_q.put_nowait(job_id)
         except queue.Full:
             with _jobs_lock:
                 _jobs.pop(job_id, None)
+            _drop_persisted(job_id)
             self._send(503, {"ok": False, "error": "queue_full"})
             return
         self._send(202, {"ok": True, "id": job_id, "status": "queued"})
 
 
 def main() -> None:
+    _load_persisted()
     threading.Thread(target=_worker, name="whisper-worker", daemon=True).start()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     _log(f"listening on http://{HOST}:{PORT}")

@@ -58,8 +58,13 @@ DB="$MOD/db/module.db"
 if [ -f "$DB" ] && [ -f "$KEY" ]; then
   sqlite3 "$DB" "UPDATE m_CloudSTTSetting SET tombstone_hmac_key_ref='$KEY' WHERE singleton_key='default' AND (tombstone_hmac_key_ref IS NULL OR tombstone_hmac_key_ref='');" 2>/dev/null || true
 fi
+if [ -f "$SRC/patch-keep-transcripts.py" ]; then
+  python3 "$SRC/patch-keep-transcripts.py"
+fi
 if [ -f "$DB" ]; then
   NOW=$(php -r 'echo (int)floor(microtime(true)*1000);' 2>/dev/null || date +%s000)
+  sqlite3 "$DB" "UPDATE m_CloudSTTCleanupRun SET state='cancelled_before_start', failure_code='retention_unset', updated_at_ms=$NOW WHERE state IN ('queued','partial','running');" 2>/dev/null || true
+  sqlite3 "$DB" "UPDATE m_CloudSTTJob SET state='waiting_recording', reason_code=NULL, terminal_at_ms=NULL, next_action_at_ms=$NOW, updated_at_ms=$NOW WHERE state='failed_local' AND reason_code IN ('recording_empty','audio_preparation_failed');" 2>/dev/null || true
   sqlite3 "$DB" "UPDATE m_CloudSTTSetting SET
     internal_enabled=1,
     min_duration_sec=CASE WHEN min_duration_sec IS NULL OR min_duration_sec>3 THEN 3 ELSE min_duration_sec END,
