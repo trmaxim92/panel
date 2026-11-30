@@ -3,6 +3,8 @@ declare(strict_types=1);
 
 namespace PredictiveDialerDev;
 
+require_once __DIR__ . '/OutboundRoute.php';
+
 class AmiClient
 {
     /** @var resource|null */
@@ -184,13 +186,14 @@ class AmiClient
     }
 
     /**
-     * Idle extensions among the campaign's operators.
-     * Extension state 0 = not in use. Does not touch the inbound queue.
+     * Idle extensions that are not paused in the queue.
+     * Extension state 0 = not in use. Queue pause is a separate flag.
      * @param list<string> $extensions
+     * @return list<string>
      */
-    public function countFreeExtensions(array $extensions): int
+    public function dialableExtensions(array $extensions, string $queue = ''): array
     {
-        $free = 0;
+        $idle = [];
         foreach ($extensions as $ext) {
             $ext = preg_replace('/\D+/', '', $ext) ?? '';
             if ($ext === '') {
@@ -202,10 +205,60 @@ class AmiClient
                 'Context' => 'internal-hints',
             ], 3.0);
             if ((string)($resp['Status'] ?? '') === '0') {
-                $free++;
+                $idle[$ext] = true;
             }
         }
-        return $free;
+        $paused = $queue !== '' ? $this->pausedExtensions($queue) : [];
+        return OutboundRoute::selectDialable($extensions, $idle, $paused);
+    }
+
+    /**
+     * @return array<string,bool>
+     */
+    public function pausedExtensions(string $queue): array
+    {
+        $queue = preg_replace('/[^\w\-]/', '', $queue) ?? '';
+        if ($queue === '') {
+            return [];
+        }
+        $resp = $this->send([
+            'Action' => 'QueueStatus',
+            'Queue' => $queue,
+        ], 5.0);
+        if (($resp['Response'] ?? '') !== 'Success') {
+            throw new \RuntimeException('QueueStatus failed: ' . ($resp['Message'] ?? 'unknown'));
+        }
+        $paused = [];
+        $kept = [];
+        $deadline = microtime(true) + 4.0;
+        while (microtime(true) < $deadline) {
+            $msg = $this->poll(0.4);
+            if ($msg === null) {
+                continue;
+            }
+            $event = $msg['Event'] ?? '';
+            if ($event === 'QueueStatusComplete') {
+                break;
+            }
+            if ($event !== 'QueueMember') {
+                $kept[] = $msg;
+                continue;
+            }
+            if (($msg['Queue'] ?? '') !== '' && (string)$msg['Queue'] !== $queue) {
+                continue;
+            }
+            $location = (string)($msg['Location'] ?? $msg['StateInterface'] ?? $msg['Name'] ?? '');
+            if (!preg_match('/(?:^|\/)(\d{2,6})(?:@|$)/', $location, $m)) {
+                continue;
+            }
+            if (!empty($msg['Paused']) && (string)$msg['Paused'] !== '0') {
+                $paused[$m[1]] = true;
+            }
+        }
+        if ($kept !== []) {
+            $this->eventBuffer = array_merge($kept, $this->eventBuffer);
+        }
+        return $paused;
     }
 
     /** @param list<array<string,string>> $events */

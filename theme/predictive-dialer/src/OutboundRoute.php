@@ -74,6 +74,26 @@ final class OutboundRoute
         return implode('&', array_values($parts));
     }
 
+    /**
+     * Operators whose phone is idle and who are not paused in the queue.
+     * @param list<string> $wanted
+     * @param array<string,bool> $idle
+     * @param array<string,bool> $paused
+     * @return list<string>
+     */
+    public static function selectDialable(array $wanted, array $idle, array $paused): array
+    {
+        $out = [];
+        foreach ($wanted as $ext) {
+            $ext = preg_replace('/\D+/', '', (string)$ext) ?? '';
+            if ($ext === '' || empty($idle[$ext]) || !empty($paused[$ext])) {
+                continue;
+            }
+            $out[] = $ext;
+        }
+        return $out;
+    }
+
     /** @param list<mixed> $members @return list<string> */
     public static function extensions(array $members): array
     {

@@ -635,6 +635,19 @@ class PredictiveDialerController extends BaseController
             $this->requireDialer();
             $ami = new \PredictiveDialerDev\AmiClient($cfg['ami'] ?? []);
             $ami->connect();
+            $running = $db->listRunnableCampaigns();
+            $members = [];
+            foreach ($running as $camp) {
+                foreach ($camp['members'] ?? [] as $member) {
+                    $members[] = $member;
+                }
+                if (!empty($camp['queue'])) {
+                    $cfg['queue'] = (string)$camp['queue'];
+                }
+            }
+            if ($members !== []) {
+                $cfg['pred_members'] = $members;
+            }
             $free = (new \PredictiveDialerDev\Dialer($cfg, $db, $ami))->freeAgents();
             $ami->disconnect();
         } catch (\Throwable $e) {

@@ -10,6 +10,12 @@ final class Dialer
     private array $cfg;
     private CampaignDb $db;
     private AmiClient $ami;
+    /** @var list<string>|null */
+    private ?array $dialableCache = null;
+    /** @var list<string> */
+    private array $claimedExt = [];
+    /** @var array<string,int> */
+    private static array $wrapUntil = [];
 
     public function __construct(array $cfg, CampaignDb $db, AmiClient $ami)
     {
@@ -30,7 +36,7 @@ final class Dialer
         $members = OutboundRoute::extensions($this->cfg['pred_members'] ?? []);
         if ($members !== []) {
             try {
-                return $this->ami->countFreeExtensions($members);
+                return count($this->dialableOperators());
             } catch (\Throwable $e) {
                 return 0;
             }
@@ -84,8 +90,18 @@ final class Dialer
         $queue = preg_replace('/[^\w\-]/', '', (string)$this->cfg['queue']) ?? '';
         $inFlight = $campaignId === null
             ? $this->db->countInFlight(0)
-            : $this->db->countInFlightOnQueue($queue);
+            : $this->db->countInFlight($campaignId);
         $maxAbs = max(1, (int)($this->cfg['max_concurrent'] ?? 1));
+        $members = OutboundRoute::extensions($this->cfg['pred_members'] ?? []);
+        // One live call per free operator. Ratio must not ring the same phone twice.
+        if ($members !== [] && empty($this->cfg['force_free_agents'])) {
+            $freeOps = count($this->dialableOperators());
+            $room = max(0, $maxAbs - $inFlight);
+            return min($freeOps, $room);
+        }
+        if ($campaignId !== null) {
+            $inFlight = $this->db->countInFlightOnQueue($queue);
+        }
         $free = $this->freeAgents();
         if ($free <= 0) {
             return 0;
@@ -113,6 +129,7 @@ final class Dialer
             (int)($this->cfg['retry_delay_minutes'] ?? 30)
         );
 
+        $this->claimedExt = [];
         $campaigns = $this->db->listRunnableCampaigns();
         if ($campaigns !== []) {
             $started = 0;
@@ -122,13 +139,14 @@ final class Dialer
                 $this->cfg = $this->cfgFromCampaign($baseCfg, $camp);
                 $part = $this->tickOneCampaign((int)$camp['id']);
                 $started += (int)($part['started'] ?? 0);
-                if (!empty($part['msg']) && (int)($part['started'] ?? 0) > 0) {
+                if (!empty($part['msg'])) {
                     $msgs[] = '#' . $camp['id'] . ' ' . $part['msg'];
                 }
             }
             $this->cfg = $baseCfg;
             if ($started === 0) {
-                return ['ok' => true, 'msg' => 'нет работы по активным кампаниям', 'started' => 0];
+                $msg = $msgs !== [] ? implode('; ', $msgs) : 'нет работы по активным кампаниям';
+                return ['ok' => true, 'msg' => $msg, 'started' => 0];
             }
             return [
                 'ok' => true,
@@ -195,6 +213,7 @@ final class Dialer
 
     private function tickOneCampaign(?int $campaignId): array
     {
+        $this->dialableCache = null;
         $slots = $this->availableSlots($campaignId);
         if ($slots <= 0) {
             $free = $this->freeAgents();
@@ -207,7 +226,19 @@ final class Dialer
         $started = 0;
         $msgs = [];
         $channelOverride = !empty($this->cfg['lab_mode']) ? LabHarness::customerChannel() : null;
+        $useMembers = OutboundRoute::extensions($this->cfg['pred_members'] ?? []) !== []
+            && empty($this->cfg['force_free_agents']);
         for ($i = 0; $i < $slots; $i++) {
+            $presetDial = null;
+            if ($useMembers) {
+                $presetDial = $this->claimOperatorDial();
+                if ($presetDial === '') {
+                    if ($started === 0) {
+                        return ['ok' => true, 'msg' => 'нет свободных операторов', 'started' => 0];
+                    }
+                    break;
+                }
+            }
             $lead = $this->db->nextDialable($campaignId);
             if (!$lead) {
                 if ($started === 0) {
@@ -215,7 +246,7 @@ final class Dialer
                 }
                 break;
             }
-            $res = $this->originateLeadAsync($lead, $channelOverride);
+            $res = $this->originateLeadAsync($lead, $channelOverride, $presetDial);
             $started++;
             $msgs[] = $res['msg'] ?? '';
             if (empty($res['ok'])) {
@@ -230,7 +261,7 @@ final class Dialer
     }
 
     /** @param array{id:int|string,phone:string,attempts?:int} $lead */
-    public function originateLeadAsync(array $lead, ?string $channelOverride = null): array
+    public function originateLeadAsync(array $lead, ?string $channelOverride = null, ?string $presetDial = null): array
     {
         $id = (int)$lead['id'];
         $phone = $lead['phone'];
@@ -246,7 +277,7 @@ final class Dialer
         // Plusofon PSTN needs real ring time; wizard/UI sometimes saved 5000 and cancelled early (AMI reason=3).
         $timeout = (int)($this->cfg['ring_timeout_ms'] ?? 35000);
         $timeout = max(20000, min(120000, $timeout));
-        $memberDial = OutboundRoute::dialString($this->cfg['pred_members'] ?? []);
+        $memberDial = $presetDial !== null ? $presetDial : $this->memberDialForOriginate();
         $actionId = 'pred-' . $id . '-' . bin2hex(random_bytes(3));
         $mode = CampaignDb::normalizeMode((string)($this->cfg['campaign_mode'] ?? 'manager'));
         $useAmd = !empty($this->cfg['amd_enabled']) || $mode === 'robot';
@@ -260,6 +291,11 @@ final class Dialer
         // Ensure bridge dialplan exists (skip in unit tests)
         if (empty($this->cfg['skip_dialplan_install'])) {
             AmdDialplan::ensure();
+        }
+
+        $reserved = $this->singleExtension($memberDial);
+        if ($reserved !== '') {
+            $this->db->setReserved($id, $reserved);
         }
 
         $resp = $this->ami->send([
@@ -291,13 +327,15 @@ final class Dialer
                     'uncertain' => true,
                 ];
             }
+            $this->db->setReserved($id, null);
+            [$maxAttempts, $retryDelay] = $this->attemptLimits($id);
             $final = $this->db->finishDialAttempt(
                 $id,
                 'failed',
                 $err !== '' ? $err : json_encode($resp),
                 $channel,
-                (int)($this->cfg['max_attempts'] ?? 3),
-                (int)($this->cfg['retry_delay_minutes'] ?? 30)
+                $maxAttempts,
+                $retryDelay
             );
             return ['ok' => false, 'msg' => "ошибка originate → $final: $err", 'lead' => $lead];
         }
@@ -334,13 +372,14 @@ final class Dialer
             if ($cur && !in_array($cur['status'], ['dialing', 'connected'], true)) {
                 return null;
             }
+            [$maxAttempts, $retryDelay] = $this->attemptLimits($leadId);
             $final = $this->db->finishDialAttempt(
                 $leadId,
                 'amd',
                 'AMD=' . $status . ' ' . $cause,
                 null,
-                (int)($this->cfg['max_attempts'] ?? 3),
-                (int)($this->cfg['retry_delay_minutes'] ?? 30)
+                $maxAttempts,
+                $retryDelay
             );
             return "лид $leadId автоответчик → $final";
         }
@@ -389,13 +428,14 @@ final class Dialer
             }
             $err = "OriginateResponse $resp reason=$reason";
             $status = in_array($reason, ['3', '5', '8'], true) ? 'noanswer' : 'failed';
+            [$maxAttempts, $retryDelay] = $this->attemptLimits($leadId);
             $final = $this->db->finishDialAttempt(
                 $leadId,
                 $status,
                 $err,
                 $msg['Channel'] ?? null,
-                (int)($this->cfg['max_attempts'] ?? 3),
-                (int)($this->cfg['retry_delay_minutes'] ?? 30)
+                $maxAttempts,
+                $retryDelay
             );
             return "лид $leadId → $final";
         }
@@ -444,9 +484,24 @@ final class Dialer
                 return null;
             }
             $cur = $this->db->getLead($id);
-            // Before an agent is bridged, only the dialplan leg (;2) may close the lead.
-            if ($cur && empty($cur['agent_ext']) && !preg_match('/;2$/', $channel)) {
-                return null;
+            if ($cur && empty($cur['agent_ext'])) {
+                // ;2 without an operator is a missed connect, not a finished talk.
+                if (!preg_match('/;2$/', $channel)) {
+                    return null;
+                }
+                [$maxAttempts, $retryDelay] = $this->attemptLimits($id);
+                $final = $this->db->finishDialAttempt(
+                    $id,
+                    'noanswer',
+                    'оператор не ответил',
+                    null,
+                    $maxAttempts,
+                    $retryDelay
+                );
+                return "лид $id без оператора → $final";
+            }
+            if ($cur && !empty($cur['agent_ext'])) {
+                $this->noteWrap((string)$cur['agent_ext']);
             }
             $done = $this->db->completeLead($id);
             return $done ? "лид $done завершён" : null;
@@ -472,13 +527,14 @@ final class Dialer
                 $done = $this->db->completeLead($id);
                 return $done ? "лид $done завершён" : null;
             }
+            [$maxAttempts, $retryDelay] = $this->attemptLimits($id);
             $final = $this->db->finishDialAttempt(
                 $id,
                 'noanswer',
                 'абонент покинул очередь',
                 null,
-                (int)($this->cfg['max_attempts'] ?? 3),
-                (int)($this->cfg['retry_delay_minutes'] ?? 30)
+                $maxAttempts,
+                $retryDelay
             );
             return "лид $id покинул очередь → $final";
         }
@@ -514,6 +570,108 @@ final class Dialer
             }
         }
         return ['ok' => $ok, 'hungup' => $hung, 'inflight' => count($inflight)];
+    }
+
+    /** @return array{0:int,1:int} */
+    private function attemptLimits(int $leadId): array
+    {
+        $max = (int)($this->cfg['max_attempts'] ?? 3);
+        $delay = (int)($this->cfg['retry_delay_minutes'] ?? 30);
+        $lead = $this->db->getLead($leadId);
+        $campId = (int)($lead['campaign_id'] ?? 0);
+        if ($campId > 0) {
+            $camp = $this->db->getCampaign($campId);
+            if ($camp) {
+                $max = max(1, (int)$camp['max_attempts']);
+                $delay = max(1, (int)$camp['retry_delay_minutes']);
+            }
+        }
+        return [$max, $delay];
+    }
+
+    /** @return list<string> */
+    private function dialableOperators(): array
+    {
+        if ($this->dialableCache !== null) {
+            return $this->dialableCache;
+        }
+        $wanted = OutboundRoute::extensions($this->cfg['pred_members'] ?? []);
+        if ($wanted === []) {
+            $this->dialableCache = [];
+            return [];
+        }
+        $queue = preg_replace('/[^\w\-]/', '', (string)$this->cfg['queue']) ?? '';
+        try {
+            $list = $this->ami->dialableExtensions($wanted, $queue);
+        } catch (\Throwable $e) {
+            $list = [];
+        }
+        $blocked = [];
+        foreach ($this->db->reservedExtensions() as $ext) {
+            $blocked[$ext] = true;
+        }
+        foreach ($this->claimedExt as $ext) {
+            $blocked[$ext] = true;
+        }
+        $now = time();
+        foreach (self::$wrapUntil as $ext => $until) {
+            if ($until > $now) {
+                $blocked[(string)$ext] = true;
+            }
+        }
+        $out = [];
+        foreach ($list as $ext) {
+            if (empty($blocked[$ext])) {
+                $out[] = $ext;
+            }
+        }
+        $this->dialableCache = $out;
+        return $out;
+    }
+
+    private function claimOperatorDial(): string
+    {
+        $list = $this->dialableOperators();
+        if ($list === []) {
+            return '';
+        }
+        $ext = (string)array_shift($list);
+        $this->dialableCache = $list;
+        $this->claimedExt[] = $ext;
+        return OutboundRoute::dialString([$ext]);
+    }
+
+    private function memberDialForOriginate(): string
+    {
+        $members = OutboundRoute::extensions($this->cfg['pred_members'] ?? []);
+        if ($members === []) {
+            return '';
+        }
+        if (!empty($this->cfg['force_free_agents'])) {
+            return OutboundRoute::dialString($members);
+        }
+        return $this->claimOperatorDial();
+    }
+
+    private function singleExtension(string $dial): string
+    {
+        if ($dial === '' || str_contains($dial, '&')) {
+            return '';
+        }
+        if (preg_match('/Local\/(\d{2,6})@internal/', $dial, $m)) {
+            return $m[1];
+        }
+        return '';
+    }
+
+    private function noteWrap(string $ext): void
+    {
+        $ext = preg_replace('/\D+/', '', $ext) ?? '';
+        $sec = max(0, (int)($this->cfg['wrapup_seconds'] ?? 0));
+        if ($ext === '' || $sec <= 0) {
+            return;
+        }
+        self::$wrapUntil[$ext] = time() + $sec;
     }
 
     /** @return list<string> */

@@ -18,6 +18,22 @@ final class AmdDialplan
         self::$ready = false;
     }
 
+    /** Re-add runtime contexts after a dialplan reload, without touching AMD. */
+    public static function refreshDialplan(): bool
+    {
+        $logs = self::install(true);
+        foreach ($logs as $row) {
+            $cmd = (string)($row['cmd'] ?? '');
+            if (!str_starts_with($cmd, 'dialplan ')) {
+                continue;
+            }
+            if ((int)($row['code'] ?? 0) !== 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public static function ensure(): bool
     {
         if (self::$ready) {
@@ -37,18 +53,18 @@ final class AmdDialplan
         return true;
     }
 
-    public static function install(): array
+    public static function install(bool $dialplanOnly = false): array
     {
         $logs = [];
-
+        if (!$dialplanOnly) {
         // Always refresh amd.conf (false INITIALSILENCE drops were from aggressive defaults).
         $amdConf = '/etc/asterisk/amd.conf';
         $src = dirname(__DIR__) . '/asterisk/amd.conf';
         $body = is_file($src)
             ? (string)file_get_contents($src)
             : "[general]\ninitial_silence=4000\ngreeting=2500\nafter_greeting_silence=2800\ntotal_analysis_time=8000\nmin_word_length=100\nbetween_words_silence=50\nmaximum_number_of_words=2\nsilence_threshold=256\nmaximum_word_length=5000\n";
-        @file_put_contents($amdConf, $body);
-        $logs[] = ['cmd' => 'write amd.conf', 'code' => 0, 'out' => 'updated'];
+        $written = @file_put_contents($amdConf, $body);
+        $logs[] = ['cmd' => 'write amd.conf', 'code' => $written === false ? 1 : 0, 'out' => $written === false ? 'not writable' : 'updated'];
 
         $out = [];
         exec('asterisk -rx ' . escapeshellarg('module load app_amd.so') . ' 2>&1', $out, $code);
@@ -56,6 +72,7 @@ final class AmdDialplan
         $out = [];
         exec('asterisk -rx ' . escapeshellarg('module reload app_amd.so') . ' 2>&1', $out, $code);
         $logs[] = ['cmd' => 'module reload app_amd.so', 'code' => $code, 'out' => implode(' | ', $out)];
+        }
 
         // Priorities (avoid nested quotes — asterisk -rx strips them):
         // 1 NoOp, 2 Answer, 3 AMD
@@ -143,7 +160,10 @@ final class AmdDialplan
             . "[pred-bridge-direct]\n"
             . "exten => s,1,NoOp(pred-bridge-direct)\n"
             . " same => n,Answer()\n"
+            . " same => n,GotoIf(\$[\${LEN(\${PRED_DIAL})}>0]?6:4)\n"
             . " same => n,Queue(\${PRED_QUEUE},tT)\n"
+            . " same => n,Hangup()\n"
+            . " same => n,Dial(\${PRED_DIAL},30,tT)\n"
             . " same => n,Hangup()\n\n"
             . "[pred-bridge]\n"
             . "exten => s,1,NoOp(pred-bridge-amd)\n"
@@ -157,7 +177,10 @@ final class AmdDialplan
             . " same => n,NoOp(amd-pad)\n"
             . " same => n,GotoIf(\$[\${CHANNEL_EXISTS(\${CUT(CHANNEL,;,1)};1)}!=1]?7:11)\n"
             . " same => n,UserEvent(PredictiveAmd,LeadID:\${PREDICTIVE_LEAD_ID},Status:HUMAN,Cause:\${AMDCAUSE})\n"
+            . " same => n,GotoIf(\$[\${LEN(\${PRED_DIAL})}>0]?15:13)\n"
             . " same => n,Queue(\${PRED_QUEUE},tT)\n"
+            . " same => n,Hangup()\n"
+            . " same => n,Dial(\${PRED_DIAL},30,tT)\n"
             . " same => n,Hangup()\n\n"
             . "[pred-informant]\n"
             . "exten => s,1,NoOp(pred-informant)\n"

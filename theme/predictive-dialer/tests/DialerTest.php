@@ -68,6 +68,8 @@ final class DialerTest
         $this->testQueueStatusKeepsCallEvents();
         $this->testCidSelectsTrunkAndMembers();
         $this->testDialEndSetsAgent();
+        $this->testPausedOperatorIsNotDialable();
+        $this->testCampaignAttemptLimitOnFailure();
     }
 
     private function testAvailableSlotsProgressiveAndPredictive(): void
@@ -300,8 +302,17 @@ final class DialerTest
             'Uniqueid' => 'dialplan-leg',
             'Channel' => 'Local/79004440032@outgoing-xxxx;2',
         ]);
-        Assert::true(str_contains((string)$note, 'завершён'), 'dialplan leg closes the lead');
-        Assert::same('completed', $this->db->getLead($id)['status'] ?? null, 'completed via ;2');
+        Assert::true(str_contains((string)$note, 'без оператора'), 'no agent is not a finished talk');
+        Assert::same('retry', $this->db->getLead($id)['status'] ?? null, 'missed operator retries');
+        $this->db->setAgent($id, '204');
+        $this->db->mark($id, 'connected', null, 'Local/79004440032@outgoing-xxxx;2');
+        $done = $d->handleAmiMessage([
+            'Event' => 'Hangup',
+            'Uniqueid' => 'dialplan-leg-2',
+            'Channel' => 'Local/79004440032@outgoing-xxxx;2',
+        ]);
+        Assert::true(str_contains((string)$done, 'завершён'), 'hangup after agent closes the lead');
+        Assert::same('completed', $this->db->getLead($id)['status'] ?? null, 'completed after agent');
     }
 
     private function testParseFreeAgentsPjsip(): void
@@ -516,5 +527,55 @@ final class DialerTest
         ]);
         Assert::same(null, $ignored, 'trunk answer is not an operator');
         Assert::same('201', $this->db->getLead($id)['agent_ext'] ?? null, 'operator unchanged');
+    }
+
+    private function testPausedOperatorIsNotDialable(): void
+    {
+        $picked = \PredictiveDialerDev\OutboundRoute::selectDialable(
+            ['204', '201'],
+            ['204' => true, '201' => true],
+            ['201' => true]
+        );
+        Assert::same(['204'], $picked, 'paused extension is skipped');
+        $none = \PredictiveDialerDev\OutboundRoute::selectDialable(
+            ['204'],
+            ['204' => false],
+            []
+        );
+        Assert::same([], $none, 'busy extension is skipped');
+    }
+
+    private function testCampaignAttemptLimitOnFailure(): void
+    {
+        $dbPath = sys_get_temp_dir() . '/pd_max_' . bin2hex(random_bytes(3)) . '.db';
+        $db = new CampaignDb($dbPath);
+        $camp = $db->createCampaign([
+            'name' => 'Once',
+            'queue' => 'Q',
+            'status' => 'ready',
+            'max_attempts' => 1,
+            'retry_delay_minutes' => 10,
+            'schedule' => ['days' => [1, 2, 3, 4, 5, 6, 7], 'start' => '00:00', 'end' => '23:59', 'timezone' => 'Europe/Moscow'],
+        ]);
+        $id = (int)$db->addPhoneReturnId('79004440070', null, $camp);
+        $db->claimById($id);
+        $ami = new FakeAmiClient();
+        $d = new Dialer([
+            'queue' => 'Q',
+            'force_free_agents' => 1,
+            'max_attempts' => 5,
+            'retry_delay_minutes' => 1,
+            'skip_dialplan_install' => true,
+            'max_concurrent' => 1,
+            'dial_ratio' => 1,
+        ], $db, $ami);
+        $d->handleAmiMessage([
+            'Event' => 'OriginateResponse',
+            'ActionID' => "pred-$id-x",
+            'Response' => 'Failure',
+            'Reason' => '3',
+        ]);
+        Assert::same('noanswer', $db->getLead($id)['status'] ?? null, 'campaign max attempts is final');
+        @unlink($dbPath);
     }
 }

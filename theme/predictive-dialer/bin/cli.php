@@ -206,6 +206,7 @@ TXT);
         $wrap = (int)($cfg['wrapup_seconds'] ?? 3);
         $lastTick = 0.0;
         $lastMsg = '';
+        $lastDialplan = 0.0;
         AmdDialplan::ensure();
         while (true) {
             if (!is_file($pidFile)) {
@@ -232,6 +233,10 @@ TXT);
                     if ($note) {
                         echo date('H:i:s') . " event: $note\n";
                     }
+                }
+                if (microtime(true) - $lastDialplan >= 60) {
+                    AmdDialplan::refreshDialplan();
+                    $lastDialplan = microtime(true);
                 }
                 if (microtime(true) - $lastTick >= $poll) {
                     $res = $dialer->tick();

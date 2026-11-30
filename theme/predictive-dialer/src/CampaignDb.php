@@ -62,6 +62,7 @@ final class CampaignDb
             'completed_at' => 'TEXT',
             'retry_after' => 'TEXT',
             'name' => 'TEXT',
+            'reserved_ext' => 'TEXT',
         ] as $col => $type) {
             if (!in_array($col, $names, true)) {
                 $this->pdo->exec("ALTER TABLE leads ADD COLUMN $col $type");
@@ -136,6 +137,33 @@ final class CampaignDb
             ':c' => $channel,
             ':id' => $id,
         ]);
+    }
+
+    public function setReserved(int $id, ?string $ext): void
+    {
+        $ext = $ext !== null ? (preg_replace('/\D+/', '', $ext) ?? '') : '';
+        $st = $this->pdo->prepare(
+            "UPDATE leads SET reserved_ext=:e, updated_at=datetime('now') WHERE id=:id"
+        );
+        $st->execute([':e' => $ext !== '' ? $ext : null, ':id' => $id]);
+    }
+
+    /** @return list<string> */
+    public function reservedExtensions(): array
+    {
+        $rows = $this->pdo->query(
+            "SELECT DISTINCT reserved_ext FROM leads
+             WHERE status IN ('dialing','connected')
+               AND reserved_ext IS NOT NULL AND reserved_ext != ''"
+        )->fetchAll(\PDO::FETCH_COLUMN);
+        $out = [];
+        foreach ($rows as $ext) {
+            $ext = (string)$ext;
+            if ($ext !== '') {
+                $out[] = $ext;
+            }
+        }
+        return $out;
     }
 
     public function setAgent(int $id, string $agentExt): void
