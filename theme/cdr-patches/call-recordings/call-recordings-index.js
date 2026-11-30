@@ -733,7 +733,7 @@ const callRecordings = {
         });
         if (!ids.length) return;
 
-        const lookupUrl = '/pbxcore/api/v3/module-cloud-speech-to-text/cdr-transcript-lookups';
+        const lookupUrl = '/pbxcore/api/v3/module-cloud-speech-to-text/transcripts:lookupCdr';
         for (let offset = 0; offset < ids.length; offset += 100) {
             const batch = ids.slice(offset, offset + 100);
             $.ajax({
