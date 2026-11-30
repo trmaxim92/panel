@@ -850,6 +850,7 @@ class PredictiveDialerController extends BaseController
         require_once self::MODULE_DIR . '/src/AmiClient.php';
         require_once self::MODULE_DIR . '/src/CampaignDb.php';
         require_once self::MODULE_DIR . '/src/SimpleXlsx.php';
+        require_once self::MODULE_DIR . '/src/OutboundRoute.php';
         require_once self::MODULE_DIR . '/src/AmdDialplan.php';
         require_once self::MODULE_DIR . '/src/Dialer.php';
         require_once self::MODULE_DIR . '/src/LabHarness.php';

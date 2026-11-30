@@ -66,6 +66,8 @@ final class DialerTest
         $this->testSharedQueueDoesNotOverdial();
         $this->testLongRingIsNotResetEarly();
         $this->testQueueStatusKeepsCallEvents();
+        $this->testCidSelectsTrunkAndMembers();
+        $this->testDialEndSetsAgent();
     }
 
     private function testAvailableSlotsProgressiveAndPredictive(): void
@@ -464,5 +466,55 @@ final class DialerTest
         Assert::same(1, $ami->countFreeQueueMembers('Q'), 'one free member');
         $left = array_map(static fn(array $e): string => (string)($e['Event'] ?? ''), $ami->bufferedEvents());
         Assert::same(['Hangup', 'UserEvent'], $left, 'call events survive QueueStatus');
+    }
+
+    private function testCidSelectsTrunkAndMembers(): void
+    {
+        $id = (int)$this->db->addPhoneReturnId('79004440060');
+        $lead = $this->db->claimById($id);
+        $d = $this->dialer([
+            'caller_id' => '79016201419',
+            'pred_members' => ['201', '202'],
+            'amd_enabled' => false,
+        ]);
+        $res = $d->originateLeadAsync($lead);
+        Assert::true(!empty($res['ok']), 'sales originate ok');
+        $last = $this->ami->sent[array_key_last($this->ami->sent)];
+        Assert::true(
+            str_contains((string)($last['Channel'] ?? ''), '@pred-SIP-TRUNK-15CF334C/n'),
+            'sales DID uses the sales trunk context'
+        );
+        Assert::true(
+            str_contains((string)($last['Variable'] ?? ''), 'PRED_DIAL=Local/201@internal/n&Local/202@internal/n'),
+            'only selected operators are dialed'
+        );
+        $sample = 'ExecIf($["${REGEX("^7[0-9]{10}$" ${EXTEN})}" == "1"]?Gosub(SIP-TRUNK-ABCDEF12-99-outgoing,${EXTEN},1))';
+        $map = \PredictiveDialerDev\OutboundRoute::gosubContexts($sample);
+        Assert::same('SIP-TRUNK-ABCDEF12-99-outgoing', $map['SIP-TRUNK-ABCDEF12'] ?? null, '7-pattern gosub discovered');
+    }
+
+    private function testDialEndSetsAgent(): void
+    {
+        $id = (int)$this->db->addPhoneReturnId('79004440061');
+        $this->db->claimById($id);
+        $this->db->setUniqueId($id, "uid-agent-$id", 'Local/x;2');
+        $d = $this->dialer();
+        $note = $d->handleAmiMessage([
+            'Event' => 'DialEnd',
+            'DialStatus' => 'ANSWER',
+            'Uniqueid' => "uid-agent-$id",
+            'DestChannel' => 'Local/201@internal-0000000a;1',
+            'Channel' => 'Local/x;2',
+        ]);
+        Assert::true(str_contains((string)$note, 'оператор 201'), 'agent noted');
+        Assert::same('201', $this->db->getLead($id)['agent_ext'] ?? null, 'agent ext stored');
+        $ignored = $d->handleAmiMessage([
+            'Event' => 'DialEnd',
+            'DialStatus' => 'ANSWER',
+            'Uniqueid' => "uid-agent-$id",
+            'DestChannel' => 'PJSIP/79004440061@SIP-TRUNK-15CF334C-00000001',
+        ]);
+        Assert::same(null, $ignored, 'trunk answer is not an operator');
+        Assert::same('201', $this->db->getLead($id)['agent_ext'] ?? null, 'operator unchanged');
     }
 }

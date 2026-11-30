@@ -195,8 +195,11 @@
                 </div>
                 <div class="ss-pd-two">
                     <div>
-                        <label class="ss-pd-label">АОН</label>
-                        <input type="text" id="wiz-cid" class="ss-pd-input" value="{{ cfg['caller_id'] }}">
+                        <label class="ss-pd-label">АОН — им выбирается транк</label>
+                        <select id="wiz-cid" class="ui dropdown ss-pd-input">
+                            <option value="79016206510"{% if cfg['caller_id'] == '79016206510' %} selected{% endif %}>79016206510 — Поддержка</option>
+                            <option value="79016201419"{% if cfg['caller_id'] == '79016201419' %} selected{% endif %}>79016201419 — Продажи</option>
+                        </select>
                     </div>
                     <div>
                         <label class="ss-pd-label">Имя АОН</label>
@@ -417,6 +420,7 @@
     $('body').addClass('ss-pd-route');
     $('#page-header').hide();
     $('#wiz-queue').dropdown({ onChange: loadMembers });
+    $('#wiz-cid').dropdown();
 
     $('#ss-pd-add-campaign').on('click', openWiz);
     $('#ss-pd-wiz-close, #ss-pd-wiz-cancel').on('click', closeWiz);

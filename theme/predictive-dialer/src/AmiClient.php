@@ -183,6 +183,31 @@ class AmiClient
         return $free;
     }
 
+    /**
+     * Idle extensions among the campaign's operators.
+     * Extension state 0 = not in use. Does not touch the inbound queue.
+     * @param list<string> $extensions
+     */
+    public function countFreeExtensions(array $extensions): int
+    {
+        $free = 0;
+        foreach ($extensions as $ext) {
+            $ext = preg_replace('/\D+/', '', $ext) ?? '';
+            if ($ext === '') {
+                continue;
+            }
+            $resp = $this->send([
+                'Action' => 'ExtensionState',
+                'Exten' => $ext,
+                'Context' => 'internal-hints',
+            ], 3.0);
+            if ((string)($resp['Status'] ?? '') === '0') {
+                $free++;
+            }
+        }
+        return $free;
+    }
+
     /** @param list<array<string,string>> $events */
     public function bufferEvents(array $events): void
     {

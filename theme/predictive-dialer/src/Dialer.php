@@ -3,6 +3,8 @@ declare(strict_types=1);
 
 namespace PredictiveDialerDev;
 
+require_once __DIR__ . '/OutboundRoute.php';
+
 final class Dialer
 {
     private array $cfg;
@@ -24,6 +26,14 @@ final class Dialer
         $queue = preg_replace('/[^\w\-]/', '', (string)$this->cfg['queue']) ?? '';
         if ($queue === '') {
             return 0;
+        }
+        $members = OutboundRoute::extensions($this->cfg['pred_members'] ?? []);
+        if ($members !== []) {
+            try {
+                return $this->ami->countFreeExtensions($members);
+            } catch (\Throwable $e) {
+                return 0;
+            }
         }
         // Prefer AMI: php-fpm (www) cannot use asterisk.ctl / `asterisk -rx`.
         try {
@@ -174,6 +184,12 @@ final class Dialer
         $mode = CampaignDb::normalizeMode((string)($camp['mode'] ?? 'manager'));
         $cfg['campaign_mode'] = $mode;
         $cfg['amd_enabled'] = !empty($camp['amd_enabled']) || $mode === 'robot';
+        $members = $camp['members'] ?? [];
+        if (is_string($members)) {
+            $decoded = json_decode($members, true);
+            $members = is_array($decoded) ? $decoded : [];
+        }
+        $cfg['pred_members'] = is_array($members) ? $members : [];
         return $cfg;
     }
 
@@ -219,13 +235,18 @@ final class Dialer
         $id = (int)$lead['id'];
         $phone = $lead['phone'];
         $ctx = $this->cfg['outgoing_context'] ?? 'outgoing';
-        $channel = $channelOverride ?: ('Local/' . $phone . '@' . $ctx . '/n');
         $cidNum = preg_replace('/\D+/', '', (string)($this->cfg['caller_id'] ?? $phone)) ?: $phone;
+        $trunk = OutboundRoute::trunkForCid($cidNum, is_array($this->cfg['trunk_by_cid'] ?? null) ? $this->cfg['trunk_by_cid'] : []);
+        if ($trunk !== '') {
+            $ctx = OutboundRoute::contextName($trunk);
+        }
+        $channel = $channelOverride ?: ('Local/' . $phone . '@' . $ctx . '/n');
         $cidName = preg_replace('/[\r\n"]+/', '', (string)($this->cfg['caller_name'] ?? 'Продажи')) ?: 'Predictive';
         $queue = preg_replace('/[^\w\-]/', '', (string)$this->cfg['queue']) ?? '';
         // Plusofon PSTN needs real ring time; wizard/UI sometimes saved 5000 and cancelled early (AMI reason=3).
         $timeout = (int)($this->cfg['ring_timeout_ms'] ?? 35000);
         $timeout = max(20000, min(120000, $timeout));
+        $memberDial = OutboundRoute::dialString($this->cfg['pred_members'] ?? []);
         $actionId = 'pred-' . $id . '-' . bin2hex(random_bytes(3));
         $mode = CampaignDb::normalizeMode((string)($this->cfg['campaign_mode'] ?? 'manager'));
         $useAmd = !empty($this->cfg['amd_enabled']) || $mode === 'robot';
@@ -251,7 +272,8 @@ final class Dialer
             'Exten' => 's',
             'Priority' => 1,
             'Async' => 'true',
-            'Variable' => 'PREDICTIVE_LEAD_ID=' . $id . ',PRED_QUEUE=' . $queue,
+            'Variable' => 'PREDICTIVE_LEAD_ID=' . $id . ',PRED_QUEUE=' . $queue
+                . ($memberDial !== '' ? ',PRED_DIAL=' . $memberDial : ''),
             'Account' => 'predictive',
         ], 8.0);
 
@@ -283,9 +305,11 @@ final class Dialer
         $this->db->mark($id, 'dialing', null, $channel);
         $this->db->setMeta($id, $actionId);
         $mode = $useAmd ? 'AMD' : 'direct';
+        $via = $trunk !== '' ? $trunk : $ctx;
+        $who = $memberDial !== '' ? ('операторы ' . str_replace('Local/', '', str_replace('@internal/n', '', $memberDial))) : $queue;
         return [
             'ok' => true,
-            'msg' => "набор $phone → $bridgeCtx ($mode) → $queue",
+            'msg' => "набор $phone → $bridgeCtx ($mode) → $who via $via",
             'lead' => $lead,
             'action_id' => $actionId,
         ];
@@ -374,6 +398,29 @@ final class Dialer
                 (int)($this->cfg['retry_delay_minutes'] ?? 30)
             );
             return "лид $leadId → $final";
+        }
+        if ($event === 'DialEnd' && strcasecmp((string)($msg['DialStatus'] ?? ''), 'ANSWER') === 0) {
+            $dest = (string)($msg['DestChannel'] ?? '');
+            if (!preg_match('/Local\/(\d{2,6})@internal/', $dest, $ext)) {
+                return null;
+            }
+            $id = null;
+            $uid = (string)($msg['Uniqueid'] ?? '');
+            $linked = (string)($msg['Linkedid'] ?? '');
+            if ($uid !== '') {
+                $id = $this->db->findIdByUniqueId($uid);
+            }
+            if ($id === null && $linked !== '' && $linked !== $uid) {
+                $id = $this->db->findIdByUniqueId($linked);
+            }
+            if ($id === null) {
+                $id = $this->db->findIdByChannel((string)($msg['Channel'] ?? ''));
+            }
+            if ($id === null) {
+                return null;
+            }
+            $this->db->setAgent($id, $ext[1]);
+            return "лид $id оператор {$ext[1]}";
         }
         if ($event === 'Hangup') {
             $uid = (string)($msg['Uniqueid'] ?? '');

@@ -3,6 +3,8 @@ declare(strict_types=1);
 
 namespace PredictiveDialerDev;
 
+require_once __DIR__ . '/OutboundRoute.php';
+
 /**
  * Install runtime dialplan for predictive bridge (+ optional AMD).
  */
@@ -63,8 +65,11 @@ final class AmdDialplan
             'dialplan remove context pred-bridge-direct',
             'dialplan add extension s,1,NoOp(pred-bridge-direct) into pred-bridge-direct',
             'dialplan add extension s,2,Answer() into pred-bridge-direct',
-            'dialplan add extension s,3,Queue(${PRED_QUEUE},tT) into pred-bridge-direct',
-            'dialplan add extension s,4,Hangup() into pred-bridge-direct',
+            'dialplan add extension s,3,GotoIf($[${LEN(${PRED_DIAL})}>0]?6:4) into pred-bridge-direct',
+            'dialplan add extension s,4,Queue(${PRED_QUEUE},tT) into pred-bridge-direct',
+            'dialplan add extension s,5,Hangup() into pred-bridge-direct',
+            'dialplan add extension s,6,Dial(${PRED_DIAL},30,tT) into pred-bridge-direct',
+            'dialplan add extension s,7,Hangup() into pred-bridge-direct',
 
             'dialplan remove context pred-bridge',
             'dialplan add extension s,1,NoOp(pred-bridge-amd) into pred-bridge',
@@ -82,8 +87,11 @@ final class AmdDialplan
             'dialplan add extension s,9,NoOp(amd-pad) into pred-bridge',
             'dialplan add extension s,10,GotoIf($[${CHANNEL_EXISTS(${CUT(CHANNEL,\\;,1)};1)}!=1]?7:11) into pred-bridge',
             'dialplan add extension s,11,UserEvent(PredictiveAmd,LeadID:${PREDICTIVE_LEAD_ID},Status:HUMAN,Cause:${AMDCAUSE}) into pred-bridge',
-            'dialplan add extension s,12,Queue(${PRED_QUEUE},tT) into pred-bridge',
-            'dialplan add extension s,13,Hangup() into pred-bridge',
+            'dialplan add extension s,12,GotoIf($[${LEN(${PRED_DIAL})}>0]?15:13) into pred-bridge',
+            'dialplan add extension s,13,Queue(${PRED_QUEUE},tT) into pred-bridge',
+            'dialplan add extension s,14,Hangup() into pred-bridge',
+            'dialplan add extension s,15,Dial(${PRED_DIAL},30,tT) into pred-bridge',
+            'dialplan add extension s,16,Hangup() into pred-bridge',
 
             'dialplan remove context pred-informant',
             'dialplan add extension s,1,NoOp(pred-informant) into pred-informant',
@@ -91,6 +99,14 @@ final class AmdDialplan
             'dialplan add extension s,3,Playback(hello-world) into pred-informant',
             'dialplan add extension s,4,Hangup() into pred-informant',
         ];
+
+        foreach (OutboundRoute::gosubContexts() as $trunk => $gosub) {
+            $outCtx = OutboundRoute::contextName($trunk);
+            $cmds[] = 'dialplan remove context ' . $outCtx;
+            $cmds[] = 'dialplan add extension _7XXXXXXXXXX,1,NoOp(' . $trunk . ') into ' . $outCtx;
+            $cmds[] = 'dialplan add extension _7XXXXXXXXXX,2,Gosub(' . $gosub . ',${EXTEN},1) into ' . $outCtx;
+            $cmds[] = 'dialplan add extension _7XXXXXXXXXX,3,Hangup() into ' . $outCtx;
+        }
 
         $ami = null;
         foreach ($cmds as $c) {
