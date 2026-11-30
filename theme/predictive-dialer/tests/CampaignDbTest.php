@@ -104,13 +104,18 @@ final class CampaignDbTest
     {
         $id = (int)$this->db->addPhoneReturnId('79001110004');
         $this->db->claimById($id);
-        $this->db->mark($id, 'amd', 'MACHINE', null);
-        // set attempts low so requeue works
+        $this->db->mark($id, 'noanswer', 'reason=3', null);
         $pdo = new PDO('sqlite:' . $this->dbPath);
         $pdo->exec("UPDATE leads SET attempts=1 WHERE id=$id");
         $n = $this->db->requeueRetryable(3, 1);
         Assert::true($n >= 1, 'requeueRetryable >=1');
-        Assert::same('retry', $this->db->getLead($id)['status'] ?? null, 'amd → retry');
+        Assert::same('retry', $this->db->getLead($id)['status'] ?? null, 'noanswer → retry');
+
+        $idAmd = (int)$this->db->addPhoneReturnId('79001110041');
+        $this->db->claimById($idAmd);
+        $this->db->mark($idAmd, 'amd', 'MACHINE', null);
+        $this->db->requeueRetryable(3, 1);
+        Assert::same('amd', $this->db->getLead($idAmd)['status'] ?? null, 'amd is not requeued');
 
         $id2 = (int)$this->db->addPhoneReturnId('79001110005');
         $this->db->claimById($id2);

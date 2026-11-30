@@ -204,6 +204,8 @@ TXT);
         $poll = (int)($cfg['poll_seconds'] ?? 2);
         $wrap = (int)($cfg['wrapup_seconds'] ?? 3);
         $lastTick = 0.0;
+        $lastMsg = '';
+        AmdDialplan::ensure();
         while (true) {
             if (!is_file($pidFile)) {
                 echo "pid file removed, stop\n";
@@ -232,7 +234,11 @@ TXT);
                 }
                 if (microtime(true) - $lastTick >= $poll) {
                     $res = $dialer->tick();
-                    echo date('H:i:s') . ' ' . ($res['msg'] ?? '') . "\n";
+                    $msg = (string)($res['msg'] ?? '');
+                    if ((int)($res['started'] ?? 0) > 0 || $msg !== $lastMsg) {
+                        echo date('H:i:s') . ' ' . $msg . "\n";
+                        $lastMsg = $msg;
+                    }
                     $lastTick = microtime(true);
                     if ((int)($res['started'] ?? 0) > 0 && $wrap > 0) {
                         usleep($wrap * 200000);
@@ -247,9 +253,11 @@ TXT);
                     $ami->disconnect();
                 } catch (Throwable $e2) {
                 }
+                AmdDialplan::invalidate();
                 $ami = new AmiClient($cfg['ami'], true);
                 $ami->connect();
                 $dialer = new Dialer($cfg, $db, $ami);
+                AmdDialplan::ensure();
             }
         }
         $ami->disconnect();

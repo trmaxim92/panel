@@ -775,14 +775,21 @@ class PredictiveDialerController extends BaseController
 
     private function tailLog(string $path, int $lines): string
     {
-        if (!is_file($path)) {
+        $fp = @fopen($path, 'rb');
+        if (!$fp) {
             return '';
         }
-        $content = @file($path, FILE_IGNORE_NEW_LINES);
-        if (!$content) {
+        $size = (int)filesize($path);
+        $read = min($size, 65536);
+        if ($read <= 0) {
+            fclose($fp);
             return '';
         }
-        return implode("\n", array_slice($content, -$lines));
+        fseek($fp, -$read, SEEK_END);
+        $chunk = (string)fread($fp, $read);
+        fclose($fp);
+        $rows = preg_split("/\r\n|\n|\r/", rtrim($chunk, "\r\n")) ?: [];
+        return implode("\n", array_slice($rows, -$lines));
     }
 
     /** @return list<array{uniqid:string,name:string,extension:string}> */

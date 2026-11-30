@@ -8,6 +8,33 @@ namespace PredictiveDialerDev;
  */
 final class AmdDialplan
 {
+    private static bool $ready = false;
+
+    /** Drop the in-process flag so the next call reinstalls after Asterisk restarts. */
+    public static function invalidate(): void
+    {
+        self::$ready = false;
+    }
+
+    public static function ensure(): bool
+    {
+        if (self::$ready) {
+            return true;
+        }
+        $logs = self::install();
+        foreach ($logs as $row) {
+            $cmd = (string)($row['cmd'] ?? '');
+            if (!str_starts_with($cmd, 'dialplan ')) {
+                continue;
+            }
+            if ((int)($row['code'] ?? 0) !== 0) {
+                return false;
+            }
+        }
+        self::$ready = true;
+        return true;
+    }
+
     public static function install(): array
     {
         $logs = [];
@@ -17,7 +44,7 @@ final class AmdDialplan
         $src = dirname(__DIR__) . '/asterisk/amd.conf';
         $body = is_file($src)
             ? (string)file_get_contents($src)
-            : "[general]\ninitial_silence=4000\ngreeting=1800\nafter_greeting_silence=1000\ntotal_analysis_time=6000\nmin_word_length=100\nbetween_words_silence=50\nmaximum_number_of_words=5\nsilence_threshold=256\nmaximum_word_length=5000\n";
+            : "[general]\ninitial_silence=4000\ngreeting=2500\nafter_greeting_silence=2800\ntotal_analysis_time=8000\nmin_word_length=100\nbetween_words_silence=50\nmaximum_number_of_words=2\nsilence_threshold=256\nmaximum_word_length=5000\n";
         @file_put_contents($amdConf, $body);
         $logs[] = ['cmd' => 'write amd.conf', 'code' => 0, 'out' => 'updated'];
 
@@ -106,13 +133,15 @@ final class AmdDialplan
             . "exten => s,1,NoOp(pred-bridge-amd)\n"
             . " same => n,Answer()\n"
             . " same => n,AMD()\n"
-            . " same => n,GotoIf(\$[\${AMDSTATUS}=HUMAN]?human:checkns)\n"
-            . " same => n(checkns),GotoIf(\$[\${AMDSTATUS}=NOTSURE]?human:checksil)\n"
-            . " same => n(checksil),GotoIf(\$[\${AMDCAUSE:0:15}=INITIALSILENCE]?human:machine)\n"
-            . " same => n(human),UserEvent(PredictiveAmd,LeadID:\${PREDICTIVE_LEAD_ID},Status:HUMAN,Cause:\${AMDCAUSE})\n"
-            . " same => n,Queue(\${PRED_QUEUE},tT)\n"
+            . " same => n,GotoIf(\$[\${AMDSTATUS}=HUMAN]?10:5)\n"
+            . " same => n,GotoIf(\$[\${AMDSTATUS}=NOTSURE]?10:6)\n"
+            . " same => n,GotoIf(\$[\${AMDCAUSE:0:14}=INITIALSILENCE]?10:7)\n"
+            . " same => n,UserEvent(PredictiveAmd,LeadID:\${PREDICTIVE_LEAD_ID},Status:MACHINE,Cause:\${AMDCAUSE})\n"
             . " same => n,Hangup()\n"
-            . " same => n(machine),UserEvent(PredictiveAmd,LeadID:\${PREDICTIVE_LEAD_ID},Status:MACHINE,Cause:\${AMDCAUSE})\n"
+            . " same => n,NoOp(amd-pad)\n"
+            . " same => n,GotoIf(\$[\${CHANNEL_EXISTS(\${CUT(CHANNEL,;,1)};1)}!=1]?7:11)\n"
+            . " same => n,UserEvent(PredictiveAmd,LeadID:\${PREDICTIVE_LEAD_ID},Status:HUMAN,Cause:\${AMDCAUSE})\n"
+            . " same => n,Queue(\${PRED_QUEUE},tT)\n"
             . " same => n,Hangup()\n\n"
             . "[pred-informant]\n"
             . "exten => s,1,NoOp(pred-informant)\n"

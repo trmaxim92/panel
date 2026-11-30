@@ -60,6 +60,12 @@ final class DialerTest
         $this->testLateSuccessDoesNotReopenAfterAmd();
         $this->testHangupByChannelFallback();
         $this->testParseFreeAgentsPjsip();
+        $this->testCustomerLegHangupDoesNotFinishBeforeAmd();
+        $this->testQueueAbandonRetries();
+        $this->testPausedCampaignDoesNotDialLegacy();
+        $this->testSharedQueueDoesNotOverdial();
+        $this->testLongRingIsNotResetEarly();
+        $this->testQueueStatusKeepsCallEvents();
     }
 
     private function testAvailableSlotsProgressiveAndPredictive(): void
@@ -151,10 +157,12 @@ final class DialerTest
         ]);
         Assert::true(str_contains((string)$note, 'ответил'), 'OriginateResponse Success');
         Assert::same('connected', $this->db->getLead($id)['status'] ?? null, 'connected');
+        $this->db->setAgent($id, '204');
 
         $note2 = $d->handleAmiMessage([
             'Event' => 'Hangup',
             'Uniqueid' => "uid-$id",
+            'Channel' => 'PJSIP/204-00000010',
         ]);
         Assert::true(str_contains((string)$note2, 'завершён'), 'Hangup → completed');
         Assert::same('completed', $this->db->getLead($id)['status'] ?? null, 'completed status');
@@ -169,7 +177,7 @@ final class DialerTest
             'Cause' => 'LONGGREETING',
         ]);
         Assert::true(str_contains((string)$note3, 'автоответчик'), 'AMD MACHINE');
-        Assert::same('retry', $this->db->getLead($id3)['status'] ?? null, 'amd → retry');
+        Assert::same('amd', $this->db->getLead($id3)['status'] ?? null, 'amd is final');
 
         $id4 = (int)$this->db->addPhoneReturnId('79004440022');
         $this->db->claimById($id4);
@@ -260,7 +268,7 @@ final class DialerTest
             'LeadID' => (string)$id,
             'Status' => 'MACHINE',
         ]);
-        Assert::same('retry', $this->db->getLead($id)['status'] ?? null, 'amd → retry');
+        Assert::same('amd', $this->db->getLead($id)['status'] ?? null, 'amd is final');
         $d->handleAmiMessage([
             'Event' => 'OriginateResponse',
             'ActionID' => "pred-$id-late",
@@ -278,13 +286,20 @@ final class DialerTest
         $this->db->claimById($id);
         $this->db->mark($id, 'connected', null, 'Local/79004440032@outgoing-xxxx;2');
         $d = $this->dialer();
-        $note = $d->handleAmiMessage([
+        $ignored = $d->handleAmiMessage([
             'Event' => 'Hangup',
             'Uniqueid' => 'other-leg-uid',
             'Channel' => 'Local/79004440032@outgoing-xxxx;1',
         ]);
-        Assert::true(str_contains((string)$note, 'завершён'), 'Hangup via channel prefix');
-        Assert::same('completed', $this->db->getLead($id)['status'] ?? null, 'completed via channel');
+        Assert::same(null, $ignored, 'customer leg hangup is ignored');
+        Assert::same('connected', $this->db->getLead($id)['status'] ?? null, 'still connected after ;1');
+        $note = $d->handleAmiMessage([
+            'Event' => 'Hangup',
+            'Uniqueid' => 'dialplan-leg',
+            'Channel' => 'Local/79004440032@outgoing-xxxx;2',
+        ]);
+        Assert::true(str_contains((string)$note, 'завершён'), 'dialplan leg closes the lead');
+        Assert::same('completed', $this->db->getLead($id)['status'] ?? null, 'completed via ;2');
     }
 
     private function testParseFreeAgentsPjsip(): void
@@ -293,5 +308,161 @@ final class DialerTest
         // behavioral check: force_free_agents still works; real parse covered when AMI present.
         $d = $this->dialer(['force_free_agents' => 3]);
         Assert::same(3, $d->freeAgents(), 'force_free_agents respected');
+    }
+
+    private function testCustomerLegHangupDoesNotFinishBeforeAmd(): void
+    {
+        $id = (int)$this->db->addPhoneReturnId('79004440040');
+        $this->db->claimById($id);
+        $this->db->setUniqueId($id, "uid-$id", 'Local/79004440040@outgoing-0001;1');
+        $this->db->mark($id, 'connected', 'reason=4', 'Local/79004440040@outgoing-0001;1');
+        $d = $this->dialer();
+        $note = $d->handleAmiMessage([
+            'Event' => 'Hangup',
+            'Uniqueid' => "uid-$id",
+            'Channel' => 'Local/79004440040@outgoing-0001;1',
+        ]);
+        Assert::same(null, $note, ';1 hangup during AMD is ignored');
+        Assert::same('connected', $this->db->getLead($id)['status'] ?? null, 'lead stays open for AMD');
+        $amd = $d->handleAmiMessage([
+            'Event' => 'UserEvent',
+            'UserEvent' => 'PredictiveAmd',
+            'LeadID' => (string)$id,
+            'Status' => 'MACHINE',
+            'Cause' => 'LONGGREETING-2500-2500',
+        ]);
+        Assert::true(str_contains((string)$amd, 'автоответчик'), 'AMD still applied');
+        Assert::same('amd', $this->db->getLead($id)['status'] ?? null, 'machine is final');
+    }
+
+    private function testQueueAbandonRetries(): void
+    {
+        $id = (int)$this->db->addPhoneReturnId('79004440041');
+        $this->db->claimById($id);
+        $this->db->setUniqueId($id, "uid-ab-$id");
+        $this->db->mark($id, 'connected', null, 'Local/x;2');
+        $d = $this->dialer();
+        $note = $d->handleAmiMessage([
+            'Event' => 'QueueCallerAbandon',
+            'Uniqueid' => "uid-ab-$id",
+        ]);
+        Assert::true(str_contains((string)$note, 'покинул очередь'), 'abandon noted');
+        Assert::same('retry', $this->db->getLead($id)['status'] ?? null, 'abandon retries');
+    }
+
+    private function testPausedCampaignDoesNotDialLegacy(): void
+    {
+        $dbPath = sys_get_temp_dir() . '/pd_pause_' . bin2hex(random_bytes(3)) . '.db';
+        $db = new CampaignDb($dbPath);
+        $db->createCampaign([
+            'name' => 'Paused',
+            'queue' => 'QUEUE-TEST',
+            'status' => 'paused',
+            'schedule' => ['days' => [1, 2, 3, 4, 5, 6, 7], 'start' => '00:00', 'end' => '23:59', 'timezone' => 'Europe/Moscow'],
+        ]);
+        $id = (int)$db->addPhoneReturnId('79004440042');
+        $d = new Dialer([
+            'queue' => 'QUEUE-TEST',
+            'force_free_agents' => 2,
+            'max_concurrent' => 2,
+            'dial_ratio' => 1.0,
+            'skip_dialplan_install' => true,
+            'campaign_paused' => false,
+            'stuck_seconds' => 90,
+            'max_attempts' => 3,
+            'retry_delay_minutes' => 30,
+            'ring_timeout_ms' => 35000,
+        ], $db, new FakeAmiClient());
+        $r = $d->tick();
+        Assert::same(0, (int)($r['started'] ?? 0), 'paused campaign starts nothing');
+        Assert::same('нет запущенных кампаний', $r['msg'] ?? '', 'no legacy fallback');
+        Assert::same('new', $db->getLead($id)['status'] ?? null, 'legacy lead stays new');
+        @unlink($dbPath);
+    }
+
+    private function testSharedQueueDoesNotOverdial(): void
+    {
+        $dbPath = sys_get_temp_dir() . '/pd_share_' . bin2hex(random_bytes(3)) . '.db';
+        $db = new CampaignDb($dbPath);
+        $schedule = ['days' => [1, 2, 3, 4, 5, 6, 7], 'start' => '00:00', 'end' => '23:59', 'timezone' => 'Europe/Moscow'];
+        $a = $db->createCampaign([
+            'name' => 'A', 'queue' => 'QUEUE-SHARED', 'status' => 'running', 'schedule' => $schedule,
+            'dial_ratio' => 1, 'max_concurrent' => 5,
+        ]);
+        $b = $db->createCampaign([
+            'name' => 'B', 'queue' => 'QUEUE-SHARED', 'status' => 'running', 'schedule' => $schedule,
+            'dial_ratio' => 1, 'max_concurrent' => 5,
+        ]);
+        $db->addPhone('79004440043', null, $a);
+        $db->addPhone('79004440044', null, $b);
+        $ami = new FakeAmiClient();
+        $d = new Dialer([
+            'queue' => 'QUEUE-SHARED',
+            'force_free_agents' => 1,
+            'max_concurrent' => 5,
+            'dial_ratio' => 1.0,
+            'skip_dialplan_install' => true,
+            'stuck_seconds' => 90,
+            'max_attempts' => 3,
+            'retry_delay_minutes' => 30,
+            'ring_timeout_ms' => 35000,
+            'caller_id' => '79016206510',
+            'caller_name' => 'Test',
+            'outgoing_context' => 'outgoing',
+        ], $db, $ami);
+        $r = $d->tick();
+        Assert::same(1, (int)($r['started'] ?? 0), 'one free agent, one call');
+        Assert::same(1, count($ami->sent), 'one Originate');
+        @unlink($dbPath);
+    }
+
+    private function testLongRingIsNotResetEarly(): void
+    {
+        $dbPath = sys_get_temp_dir() . '/pd_ring_' . bin2hex(random_bytes(3)) . '.db';
+        $db = new CampaignDb($dbPath);
+        $young = (int)$db->addPhoneReturnId('79004440045');
+        $db->claimById($young);
+        $old = (int)$db->addPhoneReturnId('79004440046');
+        $db->claimById($old);
+        $pdo = new PDO('sqlite:' . $dbPath);
+        $pdo->exec("UPDATE leads SET updated_at=datetime('now','-100 seconds') WHERE id=$young");
+        $pdo->exec("UPDATE leads SET updated_at=datetime('now','-200 seconds') WHERE id=$old");
+        $d = new Dialer([
+            'queue' => 'Q',
+            'force_free_agents' => 0,
+            'ring_timeout_ms' => 120000,
+            'stuck_seconds' => 90,
+            'max_attempts' => 3,
+            'retry_delay_minutes' => 30,
+            'skip_dialplan_install' => true,
+        ], $db, new FakeAmiClient());
+        $d->tick();
+        Assert::same('dialing', $db->getLead($young)['status'] ?? null, '100s into a 120s ring stays dialing');
+        Assert::same('retry', $db->getLead($old)['status'] ?? null, '200s past the ring window is reset');
+        @unlink($dbPath);
+    }
+
+    private function testQueueStatusKeepsCallEvents(): void
+    {
+        $ami = new class extends \PredictiveDialerDev\AmiClient {
+            public function __construct()
+            {
+                parent::__construct(['host' => '127.0.0.1', 'port' => 1, 'user' => 't', 'secret' => 't']);
+            }
+
+            public function send(array $fields, float $waitSeconds = 8.0): array
+            {
+                return ['Response' => 'Success'];
+            }
+        };
+        $ami->bufferEvents([
+            ['Event' => 'Hangup', 'Uniqueid' => 'u1', 'Channel' => 'Local/x;2'],
+            ['Event' => 'QueueMember', 'Queue' => 'Q', 'Status' => '1', 'Paused' => '0'],
+            ['Event' => 'UserEvent', 'UserEvent' => 'PredictiveAmd', 'LeadID' => '5', 'Status' => 'MACHINE'],
+            ['Event' => 'QueueStatusComplete'],
+        ]);
+        Assert::same(1, $ami->countFreeQueueMembers('Q'), 'one free member');
+        $left = array_map(static fn(array $e): string => (string)($e['Event'] ?? ''), $ami->bufferedEvents());
+        Assert::same(['Hangup', 'UserEvent'], $left, 'call events survive QueueStatus');
     }
 }

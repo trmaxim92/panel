@@ -150,6 +150,7 @@ class AmiClient
             throw new \RuntimeException('QueueStatus failed: ' . ($resp['Message'] ?? 'unknown'));
         }
         $free = 0;
+        $kept = [];
         $deadline = microtime(true) + 4.0;
         while (microtime(true) < $deadline) {
             $msg = $this->poll(0.4);
@@ -161,6 +162,11 @@ class AmiClient
                 break;
             }
             if ($event !== 'QueueMember') {
+                // Hangup / AMD / OriginateResponse share this socket. Put them back.
+                $kept[] = $msg;
+                continue;
+            }
+            if (($msg['Queue'] ?? '') !== '' && (string)$msg['Queue'] !== $queue) {
                 continue;
             }
             if (!empty($msg['Paused']) && (string)$msg['Paused'] !== '0') {
@@ -171,7 +177,26 @@ class AmiClient
                 $free++;
             }
         }
+        if ($kept !== []) {
+            $this->eventBuffer = array_merge($kept, $this->eventBuffer);
+        }
         return $free;
+    }
+
+    /** @param list<array<string,string>> $events */
+    public function bufferEvents(array $events): void
+    {
+        foreach ($events as $event) {
+            if (is_array($event)) {
+                $this->eventBuffer[] = $event;
+            }
+        }
+    }
+
+    /** @return list<array<string,string>> */
+    public function bufferedEvents(): array
+    {
+        return $this->eventBuffer;
     }
 
     /** @return array<string,string> */

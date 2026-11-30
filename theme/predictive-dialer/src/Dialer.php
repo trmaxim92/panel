@@ -71,7 +71,10 @@ final class Dialer
     /** How many new originates we may start this tick. */
     public function availableSlots(?int $campaignId = null): int
     {
-        $inFlight = $this->db->countInFlight($campaignId);
+        $queue = preg_replace('/[^\w\-]/', '', (string)$this->cfg['queue']) ?? '';
+        $inFlight = $campaignId === null
+            ? $this->db->countInFlight(0)
+            : $this->db->countInFlightOnQueue($queue);
         $maxAbs = max(1, (int)($this->cfg['max_concurrent'] ?? 1));
         $free = $this->freeAgents();
         if ($free <= 0) {
@@ -95,7 +98,7 @@ final class Dialer
             return ['ok' => true, 'msg' => 'кампания на паузе', 'started' => 0];
         }
         $this->db->resetStuckDialing(
-            (int)($this->cfg['stuck_seconds'] ?? 90),
+            $this->stuckDialingSeconds(),
             (int)($this->cfg['max_attempts'] ?? 3),
             (int)($this->cfg['retry_delay_minutes'] ?? 30)
         );
@@ -129,9 +132,27 @@ final class Dialer
         if ($this->db->hasRunningCampaigns()) {
             return ['ok' => true, 'msg' => 'кампании вне окна расписания', 'started' => 0];
         }
+        // Paused / ready campaigns must not wake the old number pool.
+        if ($this->db->hasCampaigns()) {
+            return ['ok' => true, 'msg' => 'нет запущенных кампаний', 'started' => 0];
+        }
 
-        // Legacy single-pool (no campaign rows in running state)
+        // Legacy single-pool only when the wizard has no campaigns at all.
         return $this->tickOneCampaign(null);
+    }
+
+    /** Ring timeout can be 120s; the sweeper must wait longer than that. */
+    private function stuckDialingSeconds(): int
+    {
+        $ringMs = (int)($this->cfg['ring_timeout_ms'] ?? 35000);
+        $stuck = max(90, (int)($this->cfg['stuck_seconds'] ?? 90), (int)ceil($ringMs / 1000) + 45);
+        foreach ($this->db->listRunnableCampaigns() as $camp) {
+            $ring = (int)ceil(((int)($camp['ring_timeout_ms'] ?? 0)) / 1000);
+            if ($ring > 0) {
+                $stuck = max($stuck, $ring + 45);
+            }
+        }
+        return $stuck;
     }
 
     /** @param array<string,mixed> $base @param array<string,mixed> $camp */
@@ -216,10 +237,8 @@ final class Dialer
         }
 
         // Ensure bridge dialplan exists (skip in unit tests)
-        static $dialplanReady = false;
-        if (!$dialplanReady && empty($this->cfg['skip_dialplan_install'])) {
-            AmdDialplan::install();
-            $dialplanReady = true;
+        if (empty($this->cfg['skip_dialplan_install'])) {
+            AmdDialplan::ensure();
         }
 
         $resp = $this->ami->send([
@@ -360,29 +379,61 @@ final class Dialer
             $uid = (string)($msg['Uniqueid'] ?? '');
             $linked = (string)($msg['Linkedid'] ?? '');
             $channel = (string)($msg['Channel'] ?? '');
+            // Local ;1 is the customer leg. It dies on reject while ;2 is still in AMD.
+            if (preg_match('/;1$/', $channel)) {
+                return null;
+            }
             $id = null;
             if ($uid !== '') {
-                $id = $this->db->markCompletedByUniqueId($uid);
+                $id = $this->db->findIdByUniqueId($uid);
             }
             if ($id === null && $linked !== '' && $linked !== $uid) {
-                $id = $this->db->markCompletedByUniqueId($linked);
+                $id = $this->db->findIdByUniqueId($linked);
             }
             if ($id === null && $channel !== '') {
-                $id = $this->db->markCompletedByChannel($channel);
+                $id = $this->db->findIdByChannel($channel);
             }
-            return $id ? "лид $id завершён" : null;
+            if ($id === null) {
+                return null;
+            }
+            $cur = $this->db->getLead($id);
+            // Before an agent is bridged, only the dialplan leg (;2) may close the lead.
+            if ($cur && empty($cur['agent_ext']) && !preg_match('/;2$/', $channel)) {
+                return null;
+            }
+            $done = $this->db->completeLead($id);
+            return $done ? "лид $done завершён" : null;
         }
         if ($event === 'QueueCallerAbandon') {
             $uid = (string)($msg['Uniqueid'] ?? '');
             $linked = (string)($msg['Linkedid'] ?? '');
             $id = null;
             if ($uid !== '') {
-                $id = $this->db->markCompletedByUniqueId($uid);
+                $id = $this->db->findIdByUniqueId($uid);
             }
             if ($id === null && $linked !== '') {
-                $id = $this->db->markCompletedByUniqueId($linked);
+                $id = $this->db->findIdByUniqueId($linked);
             }
-            return $id ? "лид $id покинул очередь" : null;
+            if ($id === null) {
+                return null;
+            }
+            $cur = $this->db->getLead($id);
+            if (!$cur || !in_array($cur['status'], ['dialing', 'connected'], true)) {
+                return null;
+            }
+            if (!empty($cur['agent_ext'])) {
+                $done = $this->db->completeLead($id);
+                return $done ? "лид $done завершён" : null;
+            }
+            $final = $this->db->finishDialAttempt(
+                $id,
+                'noanswer',
+                'абонент покинул очередь',
+                null,
+                (int)($this->cfg['max_attempts'] ?? 3),
+                (int)($this->cfg['retry_delay_minutes'] ?? 30)
+            );
+            return "лид $id покинул очередь → $final";
         }
         if ($event === 'AgentConnect' || $event === 'QueueMemberConnected') {
             $uid = $msg['Uniqueid'] ?? '';
@@ -409,15 +460,28 @@ final class Dialer
         $ok = $this->db->addDnc($phone, $reason);
         $hung = [];
         foreach ($inflight as $row) {
-            $ch = (string)($row['channel'] ?? '');
-            if ($ch === '') {
-                continue;
-            }
-            if ($this->hangupChannel($ch)) {
-                $hung[] = $ch;
+            foreach ($this->hangupTargets((string)($row['channel'] ?? '')) as $ch) {
+                if ($this->hangupChannel($ch)) {
+                    $hung[] = $ch;
+                }
             }
         }
         return ['ok' => $ok, 'hungup' => $hung, 'inflight' => count($inflight)];
+    }
+
+    /** @return list<string> */
+    private function hangupTargets(string $channel): array
+    {
+        $channel = trim($channel);
+        if ($channel === '') {
+            return [];
+        }
+        $targets = [$channel];
+        if (preg_match('/^(Local\/.+);[12]$/', $channel, $m)) {
+            $targets[] = $m[1] . ';1';
+            $targets[] = $m[1] . ';2';
+        }
+        return array_values(array_unique($targets));
     }
 
     public function hangupChannel(string $channel): bool

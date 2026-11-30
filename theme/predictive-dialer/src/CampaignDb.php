@@ -211,6 +211,11 @@ final class CampaignDb
         return $this->completeIfActive($id);
     }
 
+    public function completeLead(int $id): ?int
+    {
+        return $this->completeIfActive($id);
+    }
+
     private function completeIfActive(int $id): ?int
     {
         $st = $this->pdo->prepare(
@@ -250,7 +255,12 @@ final class CampaignDb
             return (string)$row['status'];
         }
         $attempts = (int)$row['attempts'];
-        $finalStatuses = ['noanswer', 'failed', 'amd'];
+        // An answering machine is a final result — do not dial the mailbox again.
+        if ($resultStatus === 'amd') {
+            $this->mark($id, 'amd', $error, $channel);
+            return 'amd';
+        }
+        $finalStatuses = ['noanswer', 'failed'];
         if (in_array($resultStatus, $finalStatuses, true) && $attempts < $maxAttempts) {
             $st = $this->pdo->prepare(
                 "UPDATE leads SET status='retry', last_error=:e,
@@ -570,6 +580,18 @@ final class CampaignDb
         return (int)$st->fetchColumn();
     }
 
+    /** In-flight leads of every campaign that rings this queue. */
+    public function countInFlightOnQueue(string $queue): int
+    {
+        $st = $this->pdo->prepare(
+            "SELECT COUNT(*) FROM leads l
+             INNER JOIN campaigns c ON c.id = l.campaign_id
+             WHERE l.status IN ('dialing','connected') AND c.queue = :q"
+        );
+        $st->execute([':q' => $queue]);
+        return (int)$st->fetchColumn();
+    }
+
     public function countByStatusForCampaign(int $campaignId): array
     {
         $st = $this->pdo->prepare(
@@ -596,18 +618,29 @@ final class CampaignDb
         $ids = $st->fetchAll(\PDO::FETCH_COLUMN);
         $n = 0;
         foreach ($ids as $id) {
+            $lead = $this->getLead((int)$id);
+            $max = $maxAttempts;
+            $delay = $retryDelayMinutes;
+            $campId = (int)($lead['campaign_id'] ?? 0);
+            if ($campId > 0) {
+                $camp = $this->getCampaign($campId);
+                if ($camp) {
+                    $max = (int)$camp['max_attempts'];
+                    $delay = (int)$camp['retry_delay_minutes'];
+                }
+            }
             $this->finishDialAttempt(
                 (int)$id,
                 'noanswer',
                 'завис в наборе',
                 null,
-                $maxAttempts,
-                $retryDelayMinutes
+                $max,
+                $delay
             );
             $n++;
         }
-        // Connected without Hangup for too long — treat as completed (call ended silently).
-        $stuckConnected = max($olderSeconds * 2, 180);
+        // A live conversation has no further DB writes. Do not close it after a few minutes.
+        $stuckConnected = 3600;
         $st2 = $this->pdo->prepare(
             "SELECT id FROM leads
              WHERE status='connected' AND updated_at < datetime('now', :mod)"
@@ -630,7 +663,7 @@ final class CampaignDb
         $st = $this->pdo->prepare(
             "UPDATE leads SET status='retry',
              retry_after=datetime('now', :delay), updated_at=datetime('now')
-             WHERE status IN ('noanswer','failed','amd') AND attempts < :max"
+             WHERE status IN ('noanswer','failed') AND attempts < :max"
         );
         $st->execute([
             ':delay' => sprintf('+%d minutes', max(1, $retryDelayMinutes)),
@@ -823,6 +856,13 @@ final class CampaignDb
     {
         return (int)$this->pdo->query(
             "SELECT COUNT(*) FROM campaigns WHERE status='running'"
+        )->fetchColumn() > 0;
+    }
+
+    public function hasCampaigns(): bool
+    {
+        return (int)$this->pdo->query(
+            "SELECT COUNT(*) FROM campaigns WHERE status != 'archived'"
         )->fetchColumn() > 0;
     }
 
