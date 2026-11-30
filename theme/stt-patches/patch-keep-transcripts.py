@@ -59,6 +59,48 @@ def main() -> None:
         "empty-recording",
     )
 
+    processor = MOD / "Lib/Processing/SubmissionProcessor.php"
+    patch(
+        processor,
+        """        } catch (Throwable) {
+            if (!$prepared instanceof PreparedAsyncAudio) {
+                $this->releaseLocalClaim($claim, 'audio_preparation_failed');""",
+        """        } catch (Throwable $prepError) {
+            if (!$prepared instanceof PreparedAsyncAudio) {
+                $this->releaseLocalClaim($claim, 'audio_preparation_failed', $prepError->getMessage());""",
+        "prep-error",
+    )
+    patch(
+        processor,
+        """    private function releaseLocalClaim(ClaimedJob $claim, string $reason): void
+    {
+        $now = $this->clock->nowMs();""",
+        """    private function releaseLocalClaim(ClaimedJob $claim, string $reason, ?string $detail = null): void
+    {
+        $now = $this->clock->nowMs();
+        $detail = str_replace(["\\r", "\\n"], ' ', (string)$detail);
+        if (strlen($detail) > 400) {
+            $detail = substr($detail, 0, 400);
+        }
+        $context = $detail === ''
+            ? '{}'
+            : (json_encode(['error' => $detail], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '{}');""",
+        "prep-context",
+    )
+    patch(
+        processor,
+        """\"UPDATE m_CloudSTTJob SET state=:target,reason_code=:reason,local_preparation_failures=:failures,next_action_at_ms=:next,terminal_at_ms=:terminal,active_attempt_id=NULL,lease_owner=NULL,lease_token=NULL,lease_expires_at_ms=NULL,lease_acquired_at_ms=NULL,row_version=row_version+1,updated_at_ms=:now WHERE id=:id AND row_version=:version AND generation=:generation AND state='submitting' AND lease_owner=:owner AND lease_token=:token AND lease_expires_at_ms>:now AND reservation_state IN ('none','released') AND NOT EXISTS (SELECT 1 FROM m_CloudSTTRemoteAttempt a WHERE a.job_id=m_CloudSTTJob.id AND a.delivery_class NOT IN ('definitely_not_sent','confirmed_non_billable_rejection'))\",
+            [
+                'target' => $terminal ? 'failed_local' : 'submit_retry',
+                'reason' => $reason,""",
+        """\"UPDATE m_CloudSTTJob SET state=:target,reason_code=:reason,reason_context_json=:context,local_preparation_failures=:failures,next_action_at_ms=:next,terminal_at_ms=:terminal,active_attempt_id=NULL,lease_owner=NULL,lease_token=NULL,lease_expires_at_ms=NULL,lease_acquired_at_ms=NULL,row_version=row_version+1,updated_at_ms=:now WHERE id=:id AND row_version=:version AND generation=:generation AND state='submitting' AND lease_owner=:owner AND lease_token=:token AND lease_expires_at_ms>:now AND reservation_state IN ('none','released') AND NOT EXISTS (SELECT 1 FROM m_CloudSTTRemoteAttempt a WHERE a.job_id=m_CloudSTTJob.id AND a.delivery_class NOT IN ('definitely_not_sent','confirmed_non_billable_rejection'))\",
+            [
+                'target' => $terminal ? 'failed_local' : 'submit_retry',
+                'reason' => $reason,
+                'context' => $context,""",
+        "prep-save",
+    )
+
 
 if __name__ == "__main__":
     main()

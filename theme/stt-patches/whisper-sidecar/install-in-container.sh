@@ -64,7 +64,7 @@ fi
 if [ -f "$DB" ]; then
   NOW=$(php -r 'echo (int)floor(microtime(true)*1000);' 2>/dev/null || date +%s000)
   sqlite3 "$DB" "UPDATE m_CloudSTTCleanupRun SET state='cancelled_before_start', failure_code='retention_unset', updated_at_ms=$NOW WHERE state IN ('queued','partial','running');" 2>/dev/null || true
-  sqlite3 "$DB" "UPDATE m_CloudSTTJob SET state='waiting_recording', reason_code=NULL, terminal_at_ms=NULL, next_action_at_ms=$NOW, updated_at_ms=$NOW WHERE state='failed_local' AND reason_code IN ('recording_empty','audio_preparation_failed');" 2>/dev/null || true
+  sqlite3 "$DB" "UPDATE m_CloudSTTJob SET state='waiting_recording', reason_code=NULL, reason_context_json='{}', terminal_at_ms=NULL, next_action_at_ms=$NOW, recording_wait_started_at_ms=$NOW, recording_check_count=0, local_preparation_failures=0, active_attempt_id=NULL, reservation_state='none', lease_owner=NULL, lease_token=NULL, lease_expires_at_ms=NULL, lease_acquired_at_ms=NULL, updated_at_ms=$NOW, row_version=row_version+1 WHERE id IN (SELECT MAX(id) FROM m_CloudSTTJob WHERE recording_relpath IS NOT NULL AND recording_relpath != '' AND ((state='failed_local' AND reason_code IN ('recording_empty','audio_preparation_failed','recording_missing_or_unstable')) OR (state='completed' AND NOT EXISTS (SELECT 1 FROM m_CloudSTTResult r WHERE r.job_id=m_CloudSTTJob.id))) GROUP BY recording_relpath);" 2>/dev/null || true
   sqlite3 "$DB" "UPDATE m_CloudSTTSetting SET
     internal_enabled=1,
     min_duration_sec=CASE WHEN min_duration_sec IS NULL OR min_duration_sec>3 THEN 3 ELSE min_duration_sec END,
