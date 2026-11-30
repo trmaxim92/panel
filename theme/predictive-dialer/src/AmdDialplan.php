@@ -34,7 +34,9 @@ final class AmdDialplan
     public static function dialplanCurrent(): bool
     {
         $text = self::cliText('dialplan show pred-bridge');
-        return str_contains($text, 'pred-bridge-amd') && str_contains($text, 'PRED_PICK');
+        return str_contains($text, 'pred-bridge-amd')
+            && str_contains($text, 'PRED_PICK')
+            && str_contains($text, 'CUT(AMDCAUSE');
     }
 
     private static function cliText(string $command): string
@@ -104,7 +106,8 @@ final class AmdDialplan
 
         // Priorities (avoid nested quotes — asterisk -rx strips them):
         // 1 NoOp, 2 Answer, 3 AMD
-        // 4 HUMAN → 10; 5 NOTSURE → 10; 6 INITIALSILENCE* → 10 (likely silent human)
+        // 4 HUMAN → 15; short word (<1500ms) → second AMD, otherwise → 10
+        // 5 NOTSURE → 10; 6 INITIALSILENCE* → 10 (silent human, no second pass)
         // 7–8 real MACHINE hangup; 10–12 queue
         $cmds = [
             'dialplan remove context pred-bridge-direct',
@@ -134,7 +137,7 @@ final class AmdDialplan
             // LONGGREETING is the anti-robot / voicemail speech — hang up.
             // Local/../n keeps this leg alive after the customer rejects, so do not
             // Queue unless the outbound leg (;1) still exists.
-            'dialplan add extension s,4,GotoIf($[${AMDSTATUS}=HUMAN]?20:5) into pred-bridge',
+            'dialplan add extension s,4,GotoIf($[${AMDSTATUS}=HUMAN]?15:5) into pred-bridge',
             'dialplan add extension s,5,GotoIf($[${AMDSTATUS}=NOTSURE]?10:6) into pred-bridge',
             'dialplan add extension s,6,GotoIf($[${AMDCAUSE:0:14}=INITIALSILENCE]?10:7) into pred-bridge',
             'dialplan add extension s,7,UserEvent(PredictiveAmd,LeadID:${PREDICTIVE_LEAD_ID},Status:MACHINE,Cause:${AMDCAUSE}) into pred-bridge',
@@ -145,6 +148,7 @@ final class AmdDialplan
             'dialplan add extension s,12,GotoIf($[${LEN(${PRED_DIAL})}>0]?18:30) into pred-bridge',
             'dialplan add extension s,13,Queue(${PRED_QUEUE},tT) into pred-bridge',
             'dialplan add extension s,14,Hangup() into pred-bridge',
+            'dialplan add extension s,15,GotoIf($[${CUT(AMDCAUSE,-,2)}<1500]?20:10) into pred-bridge',
             'dialplan add extension s,16,Dial(${PRED_PICK},30,tT) into pred-bridge',
             'dialplan add extension s,17,Hangup() into pred-bridge',
             'dialplan add extension s,18,Dial(${PRED_DIAL},30,tT) into pred-bridge',

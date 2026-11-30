@@ -73,6 +73,7 @@ final class DialerTest
         $this->testRatioWaitsForOperator();
         $this->testMachineOverridesMissedOperator();
         $this->testWrapSurvives();
+        $this->testOperatorLegHangupDoesNotCloseLead();
     }
 
     private function testAvailableSlotsProgressiveAndPredictive(): void
@@ -629,5 +630,38 @@ final class DialerTest
     {
         $this->db->setWrap('204', 30);
         Assert::same(['204'], $this->db->wrappedExtensions(), 'wrap is stored');
+    }
+
+    private function testOperatorLegHangupDoesNotCloseLead(): void
+    {
+        $id = (int)$this->db->addPhoneReturnId('79004440082');
+        $this->db->claimById($id);
+        $this->db->setUniqueId($id, "uid-op-$id", 'Local/79004440082@pred-SIP-TRUNK-AFDF3333-0001;1');
+        $this->db->setReserved($id, '204');
+        $d = $this->dialer();
+        $ignored = $d->handleAmiMessage([
+            'Event' => 'Hangup',
+            'Uniqueid' => 'other',
+            'Linkedid' => "uid-op-$id",
+            'Channel' => 'Local/204@internal-0000000b;2',
+        ]);
+        Assert::same(null, $ignored, 'operator leg is ignored');
+        Assert::same('dialing', $this->db->getLead($id)['status'] ?? null, 'lead stays in the call');
+        Assert::same('204', $this->db->getLead($id)['reserved_ext'] ?? null, 'reservation holds during the call');
+        $d->handleAmiMessage([
+            'Event' => 'Hangup',
+            'Uniqueid' => "uid-op-$id",
+            'Channel' => 'Local/79004440082@pred-SIP-TRUNK-AFDF3333-0001;2',
+        ]);
+        $lead = $this->db->getLead($id);
+        Assert::same('retry', $lead['status'] ?? null, 'customer leg ends the attempt');
+        Assert::same(null, $lead['reserved_ext'] ?? null, 'reservation cleared for the retry');
+        $again = $d->handleAmiMessage([
+            'Event' => 'Hangup',
+            'Uniqueid' => "uid-op-$id",
+            'Channel' => 'Local/79004440082@pred-SIP-TRUNK-AFDF3333-0001;2',
+        ]);
+        Assert::same(null, $again, 'second hangup does not move the retry');
+        Assert::same('оператор не ответил', $this->db->getLead($id)['last_error'] ?? null, 'retry reason stays');
     }
 }

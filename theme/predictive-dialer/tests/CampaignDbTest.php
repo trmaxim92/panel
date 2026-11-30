@@ -33,6 +33,7 @@ final class CampaignDbTest
         $this->testMarkPreservesChannel();
         $this->testDuplicateBlockedWhileRetryOrConnected();
         $this->testCountInFlight();
+        $this->testSecondFinishDoesNotResetRetry();
     }
 
     private function testNormalizePhone(): void
@@ -196,5 +197,19 @@ final class CampaignDbTest
         Assert::same(1, $db->countDialing(), 'one dialing');
         Assert::same(2, $db->countInFlight(), 'dialing+connected');
         @unlink($dbPath);
+    }
+
+    private function testSecondFinishDoesNotResetRetry(): void
+    {
+        $id = (int)$this->db->addPhoneReturnId('79001110013');
+        $this->db->claimById($id);
+        $this->db->setReserved($id, '204');
+        $this->db->finishDialAttempt($id, 'noanswer', 'first', null, 3, 30);
+        $lead = $this->db->getLead($id);
+        Assert::same('retry', $lead['status'] ?? null, 'first miss waits');
+        Assert::same(null, $lead['reserved_ext'] ?? null, 'reservation dropped with the attempt');
+        $again = $this->db->finishDialAttempt($id, 'noanswer', 'second', null, 3, 30);
+        Assert::same('retry', $again, 'already waiting');
+        Assert::same('first', $this->db->getLead($id)['last_error'] ?? null, 'retry reason is not rewritten');
     }
 }

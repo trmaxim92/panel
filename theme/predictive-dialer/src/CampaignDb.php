@@ -281,7 +281,8 @@ final class CampaignDb
     private function completeIfActive(int $id): ?int
     {
         $st = $this->pdo->prepare(
-            "UPDATE leads SET status='completed', completed_at=datetime('now'), updated_at=datetime('now')
+            "UPDATE leads SET status='completed', completed_at=datetime('now'), updated_at=datetime('now'),
+             reserved_ext=NULL
              WHERE id=:id AND status IN ('connected','dialing')"
         );
         $st->execute([':id' => $id]);
@@ -312,8 +313,8 @@ final class CampaignDb
         if (!$row) {
             return $resultStatus;
         }
-        // Only finish attempts that are still in-flight (or already waiting retry).
-        if (!in_array($row['status'], ['dialing', 'connected', 'retry'], true)) {
+        // A later hangup must not push retry_after out again.
+        if (!in_array($row['status'], ['dialing', 'connected'], true)) {
             return (string)$row['status'];
         }
         $attempts = (int)$row['attempts'];
@@ -326,7 +327,7 @@ final class CampaignDb
         if (in_array($resultStatus, $finalStatuses, true) && $attempts < $maxAttempts) {
             $st = $this->pdo->prepare(
                 "UPDATE leads SET status='retry', last_error=:e,
-                 channel=COALESCE(:c, channel),
+                 channel=COALESCE(:c, channel), reserved_ext=NULL,
                  retry_after=datetime('now', :delay), updated_at=datetime('now') WHERE id=:id"
             );
             $st->execute([
@@ -373,7 +374,7 @@ final class CampaignDb
             }
             $st = $this->pdo->prepare(
                 "UPDATE leads SET status='dialing', attempts=attempts+1, updated_at=datetime('now'),
-                 retry_after=NULL WHERE id=:id AND status IN ('new','retry')"
+                 retry_after=NULL, reserved_ext=NULL WHERE id=:id AND status IN ('new','retry')"
             );
             $st->execute([':id' => $row['id']]);
             if ($st->rowCount() === 0) {
@@ -558,7 +559,8 @@ final class CampaignDb
                 return null;
             }
             $up = $this->pdo->prepare(
-                "UPDATE leads SET status='dialing', attempts=attempts+1, updated_at=datetime('now'), retry_after=NULL
+                "UPDATE leads SET status='dialing', attempts=attempts+1, updated_at=datetime('now'),
+                 retry_after=NULL, reserved_ext=NULL
                  WHERE id=:id AND status IN ('new','retry')"
             );
             $up->execute([':id' => $id]);
@@ -599,6 +601,9 @@ final class CampaignDb
         }
         if ($status === 'completed') {
             $sql .= ", completed_at=datetime('now')";
+        }
+        if (!in_array($status, ['dialing', 'connected'], true)) {
+            $sql .= ', reserved_ext=NULL';
         }
         $sql .= ' WHERE id=:id';
         $st = $this->pdo->prepare($sql);

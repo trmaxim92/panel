@@ -499,11 +499,13 @@ final class Dialer
                 return null;
             }
             $cur = $this->db->getLead($id);
+            if (!$this->isCustomerDialLeg($channel)) {
+                return null;
+            }
+            if ($cur && !in_array((string)$cur['status'], ['dialing', 'connected'], true)) {
+                return null;
+            }
             if ($cur && empty($cur['agent_ext'])) {
-                // ;2 without an operator is a missed connect, not a finished talk.
-                if (!preg_match('/;2$/', $channel)) {
-                    return null;
-                }
                 [$maxAttempts, $retryDelay] = $this->attemptLimits($id);
                 $final = $this->db->finishDialAttempt(
                     $id,
@@ -738,6 +740,15 @@ final class Dialer
             return null;
         }
         return "оператор $ext";
+    }
+
+    /** Customer ;2 only. Local/204@internal ;2 shares the linkedid and must not close the lead. */
+    private function isCustomerDialLeg(string $channel): bool
+    {
+        if (!preg_match('/;2$/', $channel)) {
+            return false;
+        }
+        return !preg_match('/^Local\/\d{2,6}@internal/', $channel);
     }
 
     /** @return list<string> */
