@@ -30,6 +30,22 @@ final class OutboundRoute
         return preg_match('/^SIP-TRUNK-[A-Za-z0-9]+$/', $trunk) ? $trunk : '';
     }
 
+    /** How many customers to dial for this many idle operators. */
+    public static function predictiveSlots(int $free, float $ratio, int $maxConcurrent, int $inFlight): int
+    {
+        if ($free <= 0 || $maxConcurrent <= 0) {
+            return 0;
+        }
+        if ($ratio < 1.0) {
+            $ratio = 1.0;
+        }
+        if ($ratio > 5.0) {
+            $ratio = 5.0;
+        }
+        $target = min($maxConcurrent, (int)ceil($free * $ratio));
+        return max(0, $target - max(0, $inFlight));
+    }
+
     public static function contextName(string $trunk): string
     {
         return 'pred-' . $trunk;

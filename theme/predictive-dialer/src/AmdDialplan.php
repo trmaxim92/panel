@@ -18,20 +18,48 @@ final class AmdDialplan
         self::$ready = false;
     }
 
-    /** Re-add runtime contexts after a dialplan reload, without touching AMD. */
+    /**
+     * Rebuild runtime contexts only when they are missing.
+     * Removing pred-bridge while a call is inside it drops the rest of that call.
+     */
     public static function refreshDialplan(): bool
     {
-        $logs = self::install(true);
-        foreach ($logs as $row) {
-            $cmd = (string)($row['cmd'] ?? '');
-            if (!str_starts_with($cmd, 'dialplan ')) {
-                continue;
-            }
-            if ((int)($row['code'] ?? 0) !== 0) {
-                return false;
+        if (self::dialplanCurrent()) {
+            return true;
+        }
+        self::$ready = false;
+        return self::ensure();
+    }
+
+    public static function dialplanCurrent(): bool
+    {
+        $text = self::cliText('dialplan show pred-bridge');
+        return str_contains($text, 'pred-bridge-amd') && str_contains($text, 'PRED_PICK');
+    }
+
+    private static function cliText(string $command): string
+    {
+        $out = [];
+        exec('asterisk -rx ' . escapeshellarg($command) . ' 2>&1', $out, $code);
+        $text = implode("\n", $out);
+        if ($text !== '' && !str_contains($text, 'Unable to connect') && $code === 0) {
+            return $text;
+        }
+        $ami = self::amiFromConf();
+        if ($ami === null) {
+            return $text;
+        }
+        try {
+            $resp = $ami->send(['Action' => 'Command', 'Command' => $command], 4.0);
+            return (string)($resp['Output'] ?? $text);
+        } catch (\Throwable $e) {
+            return $text;
+        } finally {
+            try {
+                $ami->disconnect();
+            } catch (\Throwable $e) {
             }
         }
-        return true;
     }
 
     public static function ensure(): bool
@@ -82,11 +110,21 @@ final class AmdDialplan
             'dialplan remove context pred-bridge-direct',
             'dialplan add extension s,1,NoOp(pred-bridge-direct) into pred-bridge-direct',
             'dialplan add extension s,2,Answer() into pred-bridge-direct',
-            'dialplan add extension s,3,GotoIf($[${LEN(${PRED_DIAL})}>0]?6:4) into pred-bridge-direct',
-            'dialplan add extension s,4,Queue(${PRED_QUEUE},tT) into pred-bridge-direct',
-            'dialplan add extension s,5,Hangup() into pred-bridge-direct',
-            'dialplan add extension s,6,Dial(${PRED_DIAL},30,tT) into pred-bridge-direct',
+            'dialplan add extension s,3,UserEvent(PredictiveReady,LeadID:${PREDICTIVE_LEAD_ID}) into pred-bridge-direct',
+            'dialplan add extension s,4,GotoIf($[${LEN(${PRED_DIAL})}>0]?16:5) into pred-bridge-direct',
+            'dialplan add extension s,5,GotoIf($[${PRED_WAIT}=1]?10:6) into pred-bridge-direct',
+            'dialplan add extension s,6,Queue(${PRED_QUEUE},tT) into pred-bridge-direct',
             'dialplan add extension s,7,Hangup() into pred-bridge-direct',
+            'dialplan add extension s,8,Dial(${PRED_PICK},30,tT) into pred-bridge-direct',
+            'dialplan add extension s,9,Hangup() into pred-bridge-direct',
+            'dialplan add extension s,10,Set(TRY=0) into pred-bridge-direct',
+            'dialplan add extension s,11,GotoIf($[${LEN(${PRED_PICK})}>0]?8:12) into pred-bridge-direct',
+            'dialplan add extension s,12,Set(TRY=$[${TRY}+1]) into pred-bridge-direct',
+            'dialplan add extension s,13,GotoIf($[${TRY}>25]?7:14) into pred-bridge-direct',
+            'dialplan add extension s,14,Wait(0.4) into pred-bridge-direct',
+            'dialplan add extension s,15,Goto(11) into pred-bridge-direct',
+            'dialplan add extension s,16,Dial(${PRED_DIAL},30,tT) into pred-bridge-direct',
+            'dialplan add extension s,17,Hangup() into pred-bridge-direct',
 
             'dialplan remove context pred-bridge',
             'dialplan add extension s,1,NoOp(pred-bridge-amd) into pred-bridge',
@@ -96,7 +134,7 @@ final class AmdDialplan
             // LONGGREETING is the anti-robot / voicemail speech — hang up.
             // Local/../n keeps this leg alive after the customer rejects, so do not
             // Queue unless the outbound leg (;1) still exists.
-            'dialplan add extension s,4,GotoIf($[${AMDSTATUS}=HUMAN]?10:5) into pred-bridge',
+            'dialplan add extension s,4,GotoIf($[${AMDSTATUS}=HUMAN]?20:5) into pred-bridge',
             'dialplan add extension s,5,GotoIf($[${AMDSTATUS}=NOTSURE]?10:6) into pred-bridge',
             'dialplan add extension s,6,GotoIf($[${AMDCAUSE:0:14}=INITIALSILENCE]?10:7) into pred-bridge',
             'dialplan add extension s,7,UserEvent(PredictiveAmd,LeadID:${PREDICTIVE_LEAD_ID},Status:MACHINE,Cause:${AMDCAUSE}) into pred-bridge',
@@ -104,17 +142,33 @@ final class AmdDialplan
             'dialplan add extension s,9,NoOp(amd-pad) into pred-bridge',
             'dialplan add extension s,10,GotoIf($[${CHANNEL_EXISTS(${CUT(CHANNEL,\\;,1)};1)}!=1]?7:11) into pred-bridge',
             'dialplan add extension s,11,UserEvent(PredictiveAmd,LeadID:${PREDICTIVE_LEAD_ID},Status:HUMAN,Cause:${AMDCAUSE}) into pred-bridge',
-            'dialplan add extension s,12,GotoIf($[${LEN(${PRED_DIAL})}>0]?15:13) into pred-bridge',
+            'dialplan add extension s,12,GotoIf($[${LEN(${PRED_DIAL})}>0]?18:30) into pred-bridge',
             'dialplan add extension s,13,Queue(${PRED_QUEUE},tT) into pred-bridge',
             'dialplan add extension s,14,Hangup() into pred-bridge',
-            'dialplan add extension s,15,Dial(${PRED_DIAL},30,tT) into pred-bridge',
-            'dialplan add extension s,16,Hangup() into pred-bridge',
+            'dialplan add extension s,16,Dial(${PRED_PICK},30,tT) into pred-bridge',
+            'dialplan add extension s,17,Hangup() into pred-bridge',
+            'dialplan add extension s,18,Dial(${PRED_DIAL},30,tT) into pred-bridge',
+            'dialplan add extension s,19,Hangup() into pred-bridge',
+            'dialplan add extension s,20,Wait(1) into pred-bridge',
+            'dialplan add extension s,21,AMD() into pred-bridge',
+            'dialplan add extension s,22,GotoIf($[${AMDSTATUS}=MACHINE]?23:10) into pred-bridge',
+            'dialplan add extension s,23,GotoIf($[${AMDCAUSE:0:14}=INITIALSILENCE]?10:7) into pred-bridge',
+            'dialplan add extension s,24,Set(TRY=0) into pred-bridge',
+            'dialplan add extension s,25,GotoIf($[${LEN(${PRED_PICK})}>0]?16:26) into pred-bridge',
+            'dialplan add extension s,26,Set(TRY=$[${TRY}+1]) into pred-bridge',
+            'dialplan add extension s,27,GotoIf($[${TRY}>25]?8:28) into pred-bridge',
+            'dialplan add extension s,28,Wait(0.4) into pred-bridge',
+            'dialplan add extension s,29,Goto(25) into pred-bridge',
+            'dialplan add extension s,30,GotoIf($[${PRED_WAIT}=1]?24:13) into pred-bridge',
 
             'dialplan remove context pred-informant',
             'dialplan add extension s,1,NoOp(pred-informant) into pred-informant',
             'dialplan add extension s,2,Answer() into pred-informant',
-            'dialplan add extension s,3,Playback(hello-world) into pred-informant',
-            'dialplan add extension s,4,Hangup() into pred-informant',
+            'dialplan add extension s,3,GotoIf($[${LEN(${PRED_PLAY})}>0]?4:6) into pred-informant',
+            'dialplan add extension s,4,Playback(${PRED_PLAY}) into pred-informant',
+            'dialplan add extension s,5,Hangup() into pred-informant',
+            'dialplan add extension s,6,NoOp(informant-no-file) into pred-informant',
+            'dialplan add extension s,7,Hangup() into pred-informant',
         ];
 
         foreach (OutboundRoute::gosubContexts() as $trunk => $gosub) {

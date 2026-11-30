@@ -70,6 +70,9 @@ final class DialerTest
         $this->testDialEndSetsAgent();
         $this->testPausedOperatorIsNotDialable();
         $this->testCampaignAttemptLimitOnFailure();
+        $this->testRatioWaitsForOperator();
+        $this->testMachineOverridesMissedOperator();
+        $this->testWrapSurvives();
     }
 
     private function testAvailableSlotsProgressiveAndPredictive(): void
@@ -577,5 +580,54 @@ final class DialerTest
         ]);
         Assert::same('noanswer', $db->getLead($id)['status'] ?? null, 'campaign max attempts is final');
         @unlink($dbPath);
+    }
+
+    private function testRatioWaitsForOperator(): void
+    {
+        Assert::same(2, \PredictiveDialerDev\OutboundRoute::predictiveSlots(1, 2.0, 3, 0), 'one operator, ratio 2');
+        Assert::same(0, \PredictiveDialerDev\OutboundRoute::predictiveSlots(1, 2.0, 3, 2), 'in-flight fills the ratio');
+        $id = (int)$this->db->addPhoneReturnId('79004440080');
+        $lead = $this->db->claimById($id);
+        $d = $this->dialer([
+            'force_free_agents' => 0,
+            'pred_members' => ['204'],
+            'dial_ratio' => 2,
+            'amd_enabled' => true,
+        ]);
+        $res = $d->originateLeadAsync($lead);
+        Assert::true(!empty($res['ok']), 'ratio originate ok');
+        $last = $this->ami->sent[array_key_last($this->ami->sent)];
+        $var = (string)($last['Variable'] ?? '');
+        Assert::true(str_contains($var, 'PRED_WAIT=1'), 'operator is chosen after answer');
+        Assert::true(!str_contains($var, 'PRED_DIAL='), 'operators are not rung at originate');
+        Assert::same(null, $this->db->getLead($id)['reserved_ext'] ?? null, 'operator stays free until a human answers');
+    }
+
+    private function testMachineOverridesMissedOperator(): void
+    {
+        $id = (int)$this->db->addPhoneReturnId('79004440081');
+        $this->db->claimById($id);
+        $this->db->setUniqueId($id, "uid-miss-$id", 'Local/x;2');
+        $d = $this->dialer();
+        $d->handleAmiMessage([
+            'Event' => 'Hangup',
+            'Uniqueid' => "uid-miss-$id",
+            'Channel' => 'Local/x;2',
+        ]);
+        Assert::same('retry', $this->db->getLead($id)['status'] ?? null, 'missed operator waits for retry');
+        $d->handleAmiMessage([
+            'Event' => 'UserEvent',
+            'UserEvent' => 'PredictiveAmd',
+            'LeadID' => (string)$id,
+            'Status' => 'MACHINE',
+            'Cause' => 'LONGGREETING-2500-2500',
+        ]);
+        Assert::same('amd', $this->db->getLead($id)['status'] ?? null, 'mailbox is not dialed again');
+    }
+
+    private function testWrapSurvives(): void
+    {
+        $this->db->setWrap('204', 30);
+        Assert::same(['204'], $this->db->wrappedExtensions(), 'wrap is stored');
     }
 }

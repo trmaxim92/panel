@@ -14,8 +14,6 @@ final class Dialer
     private ?array $dialableCache = null;
     /** @var list<string> */
     private array $claimedExt = [];
-    /** @var array<string,int> */
-    private static array $wrapUntil = [];
 
     public function __construct(array $cfg, CampaignDb $db, AmiClient $ami)
     {
@@ -93,11 +91,14 @@ final class Dialer
             : $this->db->countInFlight($campaignId);
         $maxAbs = max(1, (int)($this->cfg['max_concurrent'] ?? 1));
         $members = OutboundRoute::extensions($this->cfg['pred_members'] ?? []);
-        // One live call per free operator. Ratio must not ring the same phone twice.
+        // Operators are reserved only after a human answers, so ratio can dial extra customers.
         if ($members !== [] && empty($this->cfg['force_free_agents'])) {
-            $freeOps = count($this->dialableOperators());
-            $room = max(0, $maxAbs - $inFlight);
-            return min($freeOps, $room);
+            return OutboundRoute::predictiveSlots(
+                count($this->dialableOperators()),
+                (float)($this->cfg['dial_ratio'] ?? 1.0),
+                $maxAbs,
+                $inFlight
+            );
         }
         if ($campaignId !== null) {
             $inFlight = $this->db->countInFlightOnQueue($queue);
@@ -226,19 +227,7 @@ final class Dialer
         $started = 0;
         $msgs = [];
         $channelOverride = !empty($this->cfg['lab_mode']) ? LabHarness::customerChannel() : null;
-        $useMembers = OutboundRoute::extensions($this->cfg['pred_members'] ?? []) !== []
-            && empty($this->cfg['force_free_agents']);
         for ($i = 0; $i < $slots; $i++) {
-            $presetDial = null;
-            if ($useMembers) {
-                $presetDial = $this->claimOperatorDial();
-                if ($presetDial === '') {
-                    if ($started === 0) {
-                        return ['ok' => true, 'msg' => 'нет свободных операторов', 'started' => 0];
-                    }
-                    break;
-                }
-            }
             $lead = $this->db->nextDialable($campaignId);
             if (!$lead) {
                 if ($started === 0) {
@@ -246,7 +235,7 @@ final class Dialer
                 }
                 break;
             }
-            $res = $this->originateLeadAsync($lead, $channelOverride, $presetDial);
+            $res = $this->originateLeadAsync($lead, $channelOverride);
             $started++;
             $msgs[] = $res['msg'] ?? '';
             if (empty($res['ok'])) {
@@ -277,7 +266,9 @@ final class Dialer
         // Plusofon PSTN needs real ring time; wizard/UI sometimes saved 5000 and cancelled early (AMI reason=3).
         $timeout = (int)($this->cfg['ring_timeout_ms'] ?? 35000);
         $timeout = max(20000, min(120000, $timeout));
-        $memberDial = $presetDial !== null ? $presetDial : $this->memberDialForOriginate();
+        $members = OutboundRoute::extensions($this->cfg['pred_members'] ?? []);
+        $waitPick = $members !== [] && empty($this->cfg['force_free_agents']) && $presetDial === null;
+        $memberDial = $waitPick ? '' : ($presetDial !== null ? $presetDial : $this->memberDialForOriginate());
         $actionId = 'pred-' . $id . '-' . bin2hex(random_bytes(3));
         $mode = CampaignDb::normalizeMode((string)($this->cfg['campaign_mode'] ?? 'manager'));
         $useAmd = !empty($this->cfg['amd_enabled']) || $mode === 'robot';
@@ -293,8 +284,12 @@ final class Dialer
             AmdDialplan::ensure();
         }
 
+        $play = '';
+        if (($this->cfg['campaign_mode'] ?? '') === 'informant') {
+            $play = preg_replace('/[^a-zA-Z0-9_\-\/]/', '', (string)($this->cfg['informant_playback'] ?? '')) ?? '';
+        }
         $reserved = $this->singleExtension($memberDial);
-        if ($reserved !== '') {
+        if ($reserved !== '' && !$waitPick) {
             $this->db->setReserved($id, $reserved);
         }
 
@@ -309,7 +304,9 @@ final class Dialer
             'Priority' => 1,
             'Async' => 'true',
             'Variable' => 'PREDICTIVE_LEAD_ID=' . $id . ',PRED_QUEUE=' . $queue
-                . ($memberDial !== '' ? ',PRED_DIAL=' . $memberDial : ''),
+                . ($memberDial !== '' ? ',PRED_DIAL=' . $memberDial : '')
+                . ($waitPick ? ',PRED_WAIT=1' : '')
+                . ($play !== '' ? ',PRED_PLAY=' . $play : ''),
             'Account' => 'predictive',
         ], 8.0);
 
@@ -366,9 +363,20 @@ final class Dialer
             // Dialplan already decided: HUMAN event means the customer leg is still up.
             if ($status === 'HUMAN' || $status === 'NOTSURE') {
                 $this->db->mark($leadId, 'connected', 'AMD=' . $status . ' ' . $cause, null);
-                return "лид $leadId человек (AMD {$status}" . ($cause !== '' ? "/{$cause}" : '') . ')';
+                $picked = $this->assignOperator($leadId, (string)($msg['Channel'] ?? ''));
+                $note = "лид $leadId человек (AMD {$status}" . ($cause !== '' ? "/{$cause}" : '') . ')';
+                return $picked !== null ? ($note . ', ' . $picked) : $note;
             }
             $cur = $this->db->getLead($leadId);
+            if (
+                $cur
+                && in_array((string)$cur['status'], ['retry', 'noanswer'], true)
+                && str_contains((string)($cur['last_error'] ?? ''), 'оператор не ответил')
+            ) {
+                $this->db->mark($leadId, 'amd', 'AMD=' . $status . ' ' . $cause, null);
+                $this->db->setReserved($leadId, null);
+                return "лид $leadId автоответчик → amd";
+            }
             if ($cur && !in_array($cur['status'], ['dialing', 'connected'], true)) {
                 return null;
             }
@@ -438,6 +446,13 @@ final class Dialer
                 $retryDelay
             );
             return "лид $leadId → $final";
+        }
+        if ($event === 'UserEvent' && ($msg['UserEvent'] ?? '') === 'PredictiveReady') {
+            $leadId = (int)($msg['LeadID'] ?? 0);
+            if ($leadId <= 0) {
+                return null;
+            }
+            return $this->assignOperator($leadId, (string)($msg['Channel'] ?? ''));
         }
         if ($event === 'DialEnd' && strcasecmp((string)($msg['DialStatus'] ?? ''), 'ANSWER') === 0) {
             $dest = (string)($msg['DestChannel'] ?? '');
@@ -613,11 +628,8 @@ final class Dialer
         foreach ($this->claimedExt as $ext) {
             $blocked[$ext] = true;
         }
-        $now = time();
-        foreach (self::$wrapUntil as $ext => $until) {
-            if ($until > $now) {
-                $blocked[(string)$ext] = true;
-            }
+        foreach ($this->db->wrappedExtensions() as $ext) {
+            $blocked[$ext] = true;
         }
         $out = [];
         foreach ($list as $ext) {
@@ -671,7 +683,61 @@ final class Dialer
         if ($ext === '' || $sec <= 0) {
             return;
         }
-        self::$wrapUntil[$ext] = time() + $sec;
+        $this->db->setWrap($ext, $sec);
+    }
+
+    private function cfgForLead(int $leadId): array
+    {
+        $lead = $this->db->getLead($leadId);
+        if (!$lead) {
+            return $this->cfg;
+        }
+        $campId = (int)($lead['campaign_id'] ?? 0);
+        if ($campId <= 0) {
+            return $this->cfg;
+        }
+        $camp = $this->db->getCampaign($campId);
+        if (!$camp) {
+            return $this->cfg;
+        }
+        $camp['members'] = json_decode((string)($camp['members_json'] ?? ''), true) ?: [];
+        $camp['schedule'] = json_decode((string)($camp['schedule_json'] ?? ''), true) ?: [];
+        return $this->cfgFromCampaign($this->cfg, $camp);
+    }
+
+    private function assignOperator(int $leadId, string $channel): ?string
+    {
+        $saved = $this->cfg;
+        $this->cfg = $this->cfgForLead($leadId);
+        $this->dialableCache = null;
+        $members = OutboundRoute::extensions($this->cfg['pred_members'] ?? []);
+        if ($members === [] || $channel === '') {
+            $this->cfg = $saved;
+            return null;
+        }
+        $dial = $this->claimOperatorDial();
+        $this->cfg = $saved;
+        $ext = $this->singleExtension($dial);
+        if ($ext === '') {
+            return null;
+        }
+        $this->db->setReserved($leadId, $ext);
+        try {
+            $resp = $this->ami->send([
+                'Action' => 'Setvar',
+                'Channel' => $channel,
+                'Variable' => 'PRED_PICK',
+                'Value' => $dial,
+            ], 3.0);
+        } catch (\Throwable $e) {
+            $this->db->setReserved($leadId, null);
+            return null;
+        }
+        if (($resp['Response'] ?? '') !== 'Success') {
+            $this->db->setReserved($leadId, null);
+            return null;
+        }
+        return "оператор $ext";
     }
 
     /** @return list<string> */

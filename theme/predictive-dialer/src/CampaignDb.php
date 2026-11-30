@@ -113,6 +113,12 @@ final class CampaignDb
         $this->pdo->exec('CREATE INDEX IF NOT EXISTS idx_leads_status ON leads(status)');
         $this->pdo->exec('CREATE INDEX IF NOT EXISTS idx_campaigns_status ON campaigns(status)');
         $this->pdo->exec('CREATE INDEX IF NOT EXISTS idx_dnc_phone ON dnc(phone)');
+        $this->pdo->exec(
+            "CREATE TABLE IF NOT EXISTS operator_wrap (
+              ext TEXT PRIMARY KEY,
+              until_ts INTEGER NOT NULL
+            )"
+        );
     }
 
     public function setMeta(int $id, string $actionId): void
@@ -137,6 +143,34 @@ final class CampaignDb
             ':c' => $channel,
             ':id' => $id,
         ]);
+    }
+
+    public function setWrap(string $ext, int $seconds): void
+    {
+        $ext = preg_replace('/\D+/', '', $ext) ?? '';
+        if ($ext === '' || $seconds <= 0) {
+            return;
+        }
+        $until = time() + $seconds;
+        $this->pdo->prepare(
+            "INSERT INTO operator_wrap(ext, until_ts) VALUES(:e, :u)
+             ON CONFLICT(ext) DO UPDATE SET until_ts = :u"
+        )->execute([':e' => $ext, ':u' => $until]);
+    }
+
+    /** @return list<string> */
+    public function wrappedExtensions(): array
+    {
+        $st = $this->pdo->prepare('SELECT ext FROM operator_wrap WHERE until_ts > :n');
+        $st->execute([':n' => time()]);
+        $out = [];
+        foreach ($st->fetchAll(\PDO::FETCH_COLUMN) as $ext) {
+            $ext = (string)$ext;
+            if ($ext !== '') {
+                $out[] = $ext;
+            }
+        }
+        return $out;
     }
 
     public function setReserved(int $id, ?string $ext): void

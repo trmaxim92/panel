@@ -300,7 +300,11 @@ class AmiClient
             }
             $k = substr($line, 0, $pos);
             $v = trim(substr($line, $pos + 1));
-            $out[$k] = $v;
+            if (array_key_exists($k, $out) && $k === 'Output') {
+                $out[$k] .= "\n" . $v;
+            } else {
+                $out[$k] = $v;
+            }
         }
         return $out;
     }
