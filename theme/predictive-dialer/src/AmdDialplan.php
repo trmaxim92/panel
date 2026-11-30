@@ -43,19 +43,20 @@ final class AmdDialplan
             'dialplan add extension s,1,NoOp(pred-bridge-amd) into pred-bridge',
             'dialplan add extension s,2,Answer() into pred-bridge',
             'dialplan add extension s,3,AMD() into pred-bridge',
-            // AMDCAUSE looks like INITIALSILENCE-2500-2500 (14 chars) or LONGGREETING-...
-            // :0:15 never equals INITIALSILENCE, so silent humans were hung up.
-            'dialplan add extension s,4,GotoIf($[${AMDSTATUS}=HUMAN]?12:5) into pred-bridge',
-            'dialplan add extension s,5,GotoIf($[${AMDSTATUS}=NOTSURE]?12:6) into pred-bridge',
-            'dialplan add extension s,6,GotoIf($[${AMDCAUSE:0:14}=INITIALSILENCE]?12:7) into pred-bridge',
-            'dialplan add extension s,7,GotoIf($[${AMDCAUSE:0:12}=LONGGREETING]?12:8) into pred-bridge',
-            'dialplan add extension s,8,UserEvent(PredictiveAmd,LeadID:${PREDICTIVE_LEAD_ID},Status:MACHINE,Cause:${AMDCAUSE}) into pred-bridge',
-            'dialplan add extension s,9,Hangup() into pred-bridge',
-            'dialplan add extension s,10,NoOp(amd-pad) into pred-bridge',
-            'dialplan add extension s,11,NoOp(amd-pad2) into pred-bridge',
-            'dialplan add extension s,12,UserEvent(PredictiveAmd,LeadID:${PREDICTIVE_LEAD_ID},Status:HUMAN,Cause:${AMDCAUSE}) into pred-bridge',
-            'dialplan add extension s,13,Queue(${PRED_QUEUE},tT) into pred-bridge',
-            'dialplan add extension s,14,Hangup() into pred-bridge',
+            // HUMAN / NOTSURE / silent pickup may go to the queue.
+            // LONGGREETING is the anti-robot / voicemail speech — hang up.
+            // Local/../n keeps this leg alive after the customer rejects, so do not
+            // Queue unless the outbound leg (;1) still exists.
+            'dialplan add extension s,4,GotoIf($[${AMDSTATUS}=HUMAN]?10:5) into pred-bridge',
+            'dialplan add extension s,5,GotoIf($[${AMDSTATUS}=NOTSURE]?10:6) into pred-bridge',
+            'dialplan add extension s,6,GotoIf($[${AMDCAUSE:0:14}=INITIALSILENCE]?10:7) into pred-bridge',
+            'dialplan add extension s,7,UserEvent(PredictiveAmd,LeadID:${PREDICTIVE_LEAD_ID},Status:MACHINE,Cause:${AMDCAUSE}) into pred-bridge',
+            'dialplan add extension s,8,Hangup() into pred-bridge',
+            'dialplan add extension s,9,NoOp(amd-pad) into pred-bridge',
+            'dialplan add extension s,10,GotoIf($[${CHANNEL_EXISTS(${CUT(CHANNEL,\\;,1)};1)}!=1]?7:11) into pred-bridge',
+            'dialplan add extension s,11,UserEvent(PredictiveAmd,LeadID:${PREDICTIVE_LEAD_ID},Status:HUMAN,Cause:${AMDCAUSE}) into pred-bridge',
+            'dialplan add extension s,12,Queue(${PRED_QUEUE},tT) into pred-bridge',
+            'dialplan add extension s,13,Hangup() into pred-bridge',
 
             'dialplan remove context pred-informant',
             'dialplan add extension s,1,NoOp(pred-informant) into pred-informant',

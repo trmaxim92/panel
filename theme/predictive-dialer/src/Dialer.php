@@ -282,10 +282,8 @@ final class Dialer
                 return null;
             }
             $cause = (string)($msg['Cause'] ?? '');
-            // Silent pickup is often classified MACHINE/INITIALSILENCE — treat as human.
-            $silentHuman = $status === 'NOTSURE'
-                || ($status === 'MACHINE' && str_starts_with($cause, 'INITIALSILENCE'));
-            if ($status === 'HUMAN' || $silentHuman) {
+            // Dialplan already decided: HUMAN event means the customer leg is still up.
+            if ($status === 'HUMAN' || $status === 'NOTSURE') {
                 $this->db->mark($leadId, 'connected', 'AMD=' . $status . ' ' . $cause, null);
                 return "лид $leadId человек (AMD {$status}" . ($cause !== '' ? "/{$cause}" : '') . ')';
             }
