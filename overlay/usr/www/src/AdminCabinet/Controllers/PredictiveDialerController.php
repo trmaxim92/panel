@@ -165,7 +165,7 @@ class PredictiveDialerController extends BaseController
         }
         $res = $this->db()->importText($raw, null, true);
         $this->view->success = true;
-        $this->view->message = "Найдено номеров: {$res['added']}, неверных: {$res['invalid']}, в стоп-листе: {$res['skipped']}";
+        $this->view->message = "Найдено номеров: {$res['added']}, неверных: {$res['invalid']}, пропущено: {$res['skipped']} (стоп-лист или уже был разговор)";
         $this->view->data = $res;
     }
 
