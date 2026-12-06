@@ -125,7 +125,7 @@ if [ -d "$PD_SRC/src" ] && [ -f "$PD_SRC/bin/cli.php" ]; then
   # Keepalive: restores the worker after a container restart, rotates worker.log.
   if [ -f "$PD_SRC/bin/ensure-worker.sh" ]; then
     docker cp "$PD_SRC/bin/ensure-worker.sh" "$CONTAINER:$PD_DEST/bin/ensure-worker.sh"
-    docker exec "$CONTAINER" sh -c "chmod 755 '$PD_DEST/bin/ensure-worker.sh'; (crontab -l 2>/dev/null | grep -v predictive-ensure; echo '*/2 * * * * $PD_DEST/bin/ensure-worker.sh >/dev/null 2>&1') | crontab - 2>/dev/null || true"
+    docker exec "$CONTAINER" sh -c "chmod 755 '$PD_DEST/bin/ensure-worker.sh'; (crontab -l 2>/dev/null | grep -v 'ensure-worker.sh'; echo '*/2 * * * * $PD_DEST/bin/ensure-worker.sh >/dev/null 2>&1') | crontab - 2>/dev/null || true"
   fi
   # php-fpm (www) must write campaign.db / worker.pid — root docker cp leaves them readonly for UI
   docker exec "$CONTAINER" sh -c "chown -R www:www '$PD_DEST/data' 2>/dev/null || true; chmod 775 '$PD_DEST/data' 2>/dev/null || true; chmod 664 '$PD_DEST/data'/* 2>/dev/null || true"
