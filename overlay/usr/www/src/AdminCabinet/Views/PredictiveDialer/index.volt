@@ -466,12 +466,13 @@
       $('#wiz-cname').val(c.caller_name || '');
       $('#wiz-amd').prop('checked', !!Number(c.amd_enabled));
       setWizardMode(c.mode || 'manager');
-      if (c.caller_id) {
+      var cid = c.caller_id || (wiz.defaults ? wiz.defaults.cid : '');
+      if (cid) {
         var $cid = $('#wiz-cid');
-        if (!$cid.find('option[value="' + c.caller_id + '"]').length) {
-          $cid.append('<option value="' + c.caller_id + '">' + c.caller_id + '</option>');
+        if (!$cid.find('option[value="' + cid + '"]').length) {
+          $cid.append('<option value="' + cid + '">' + cid + '</option>');
         }
-        $cid.dropdown('set selected', String(c.caller_id));
+        $cid.dropdown('set selected', String(cid));
       }
       wiz.suppressMembersLoad = true;
       $('#wiz-queue').dropdown('set selected', c.queue || '');
