@@ -45,7 +45,7 @@
         </div>
         {% else %}
         {% for c in campaigns %}
-        <article class="ss-pd-camp" data-id="{{ c['id'] }}">
+        <article class="ss-pd-camp" data-id="{{ c['id'] }}" title="Открыть статистику">
             <div class="ss-pd-camp-top">
                 <div>
                     <h3>{{ c['name'] }}</h3>
@@ -57,6 +57,7 @@
                     </div>
                 </div>
                 <div class="ss-pd-camp-actions">
+                    <button type="button" class="ui mini button ss-pd-camp-stats" data-id="{{ c['id'] }}">Статистика</button>
                     {% if c['status'] != 'running' %}
                     <button type="button" class="ui mini positive button ss-pd-camp-run" data-id="{{ c['id'] }}">Запустить</button>
                     {% else %}
@@ -229,6 +230,67 @@
     </div>
 </div>
 
+{# ── Campaign statistics modal ─────────────────────────────── #}
+<div class="ss-pd-wiz-backdrop" id="ss-pd-stats" hidden>
+    <div class="ss-pd-wiz ss-pd-stats" role="dialog" aria-modal="true">
+        <div class="ss-pd-wiz-head">
+            <div>
+                <h2 id="ss-pd-stats-title">Статистика кампании</h2>
+                <p class="ss-pd-wiz-sub">АО — автоответчик, НДЗ — недозвон/ошибка/повтор</p>
+            </div>
+            <button type="button" class="ss-pd-wiz-close" id="ss-pd-stats-close" aria-label="Закрыть">&times;</button>
+        </div>
+        <div class="ss-pd-wiz-body">
+            <div class="ss-pd-stats-cards">
+                <div class="ss-pd-stat"><span>Всего</span><b id="ss-pd-st-total">0</b></div>
+                <div class="ss-pd-stat"><span>АО</span><b id="ss-pd-st-amd">0</b></div>
+                <div class="ss-pd-stat"><span>НДЗ</span><b id="ss-pd-st-ndz">0</b></div>
+                <div class="ss-pd-stat"><span>Разговоры</span><b id="ss-pd-st-talk">0</b></div>
+            </div>
+
+            <div class="ss-pd-two">
+                <div>
+                    <label class="ss-pd-label">С даты</label>
+                    <input type="date" id="ss-pd-st-from" class="ss-pd-input">
+                </div>
+                <div>
+                    <label class="ss-pd-label">По дату</label>
+                    <input type="date" id="ss-pd-st-to" class="ss-pd-input">
+                </div>
+            </div>
+
+            <label class="ss-pd-label" style="margin-top:12px">Что включить в таблицу и CSV</label>
+            <div class="ss-pd-st-filters" id="ss-pd-st-statuses">
+                <label class="ss-pd-check" title="Автоответчик / голосовая почта"><input type="checkbox" value="amd" checked> АО</label>
+                <label class="ss-pd-check" title="Недозвон, ошибка набора или ожидание повтора"><input type="checkbox" value="ndz" checked> НДЗ</label>
+                <label class="ss-pd-check" title="Состоявшийся разговор"><input type="checkbox" value="talk" checked> Разговоры</label>
+            </div>
+
+            <label class="ss-pd-label" style="margin-top:12px">Поиск по номеру или имени</label>
+            <input type="text" id="ss-pd-st-q" class="ss-pd-input" placeholder="79001234567 или Иван">
+
+            <div class="ss-pd-actions">
+                <button type="button" class="ui primary button" id="ss-pd-st-apply">Применить</button>
+                <button type="button" class="ui button" id="ss-pd-st-reset">Сбросить</button>
+                <button type="button" class="ui button" id="ss-pd-st-export"><i class="download icon"></i> Экспорт CSV</button>
+            </div>
+            <p class="ss-pd-muted" id="ss-pd-st-meta"></p>
+            <div class="ss-pd-table-wrap ss-pd-st-table">
+                <table class="ui celled compact table">
+                    <thead><tr><th>Номер</th><th>Имя</th><th>Статус</th><th>Попыток</th><th>Оператор</th><th>Обновлён</th></tr></thead>
+                    <tbody id="ss-pd-st-rows"></tbody>
+                </table>
+            </div>
+        </div>
+        <div class="ss-pd-wiz-foot">
+            <span class="ss-pd-muted">Данные по текущей базе кампании</span>
+            <div class="ss-pd-wiz-foot-right">
+                <button type="button" class="ui button" id="ss-pd-st-close">Закрыть</button>
+            </div>
+        </div>
+    </div>
+</div>
+
 <script>
 (function () {
   var base = globalRootUrl + 'predictive-dialer/';
@@ -236,6 +298,11 @@
   var statusLabels = {
     draft: 'черновик', ready: 'готова', running: 'идёт', paused: 'пауза', archived: 'архив'
   };
+  var leadStatusLabels = {
+    new: 'Новый', dialing: 'Набор', connected: 'Разговор', completed: 'Разговор (завершён)',
+    noanswer: 'Недозвон', failed: 'Ошибка', retry: 'Повтор', amd: 'АО', dnc: 'Стоп-лист'
+  };
+  var stat = { campaignId: 0 };
   var wiz = {
     step: 1,
     mode: 'manager',
@@ -265,16 +332,17 @@
     }
     var html = list.map(function (c) {
       var leads = c.leads || {};
+      var statsBtn = '<button type="button" class="ui mini button ss-pd-camp-stats" data-id="'+c.id+'">Статистика</button>';
       var runBtn = c.status !== 'running'
         ? '<button type="button" class="ui mini positive button ss-pd-camp-run" data-id="'+c.id+'">Запустить</button>'
         : '<button type="button" class="ui mini button ss-pd-camp-pause" data-id="'+c.id+'">Пауза</button>';
-      return '<article class="ss-pd-camp" data-id="'+c.id+'">' +
+      return '<article class="ss-pd-camp" data-id="'+c.id+'" title="Открыть статистику">' +
         '<div class="ss-pd-camp-top"><div><h3></h3><div class="ss-pd-camp-meta">' +
         '<span class="ss-pd-tag">'+(modeLabels[c.mode]||c.mode)+'</span>' +
         '<span class="ss-pd-tag ss-pd-tag-'+c.status+'">'+(statusLabels[c.status]||c.status)+'</span>' +
         (c.in_schedule ? '<span class="ss-pd-tag is-ok">в окне</span>' : '<span class="ss-pd-tag">вне окна</span>') +
         '<span class="ss-pd-muted">'+(c.queue||'')+'</span></div></div>' +
-        '<div class="ss-pd-camp-actions">'+runBtn+
+        '<div class="ss-pd-camp-actions">'+statsBtn+runBtn+
         '<button type="button" class="ui mini button ss-pd-camp-del" data-id="'+c.id+'">Удалить</button></div></div>' +
         '<div class="ss-pd-camp-stats">' +
         '<span>Всего <b>'+(c.leads_total||0)+'</b></span>' +
@@ -426,6 +494,112 @@
       .always(function () { $btn.removeClass('loading disabled'); });
   }
 
+  function statsGroups() {
+    var out = [];
+    $('#ss-pd-st-statuses input:checked').each(function () { out.push(this.value); });
+    return out;
+  }
+  function openStats(id, name) {
+    stat.campaignId = Number(id) || 0;
+    if (!stat.campaignId) return;
+    $('#ss-pd-stats-title').text('Статистика: ' + (name || ('#' + id)));
+    $('#ss-pd-st-from, #ss-pd-st-to, #ss-pd-st-q').val('');
+    $('#ss-pd-st-statuses input').prop('checked', true);
+    $('#ss-pd-stats').prop('hidden', false);
+    $('body').addClass('ss-pd-wiz-open');
+    loadStats();
+  }
+  function closeStats() {
+    $('#ss-pd-stats').prop('hidden', true);
+    $('body').removeClass('ss-pd-wiz-open');
+  }
+  function statsFilters() {
+    return {
+      id: stat.campaignId,
+      statuses: JSON.stringify(statsGroups()),
+      date_from: $('#ss-pd-st-from').val() || '',
+      date_to: $('#ss-pd-st-to').val() || '',
+      q: $.trim($('#ss-pd-st-q').val())
+    };
+  }
+  function paintStats(data) {
+    var s = (data && data.summary) || {};
+    $('#ss-pd-st-total').text(s.total || 0);
+    $('#ss-pd-st-amd').text(s.amd || 0);
+    $('#ss-pd-st-ndz').text(s.ndz || 0);
+    $('#ss-pd-st-talk').text(s.talk || 0);
+    var rows = (data && data.rows) || [];
+    var matched = (data && data.matched != null) ? data.matched : rows.length;
+    $('#ss-pd-st-meta').text('Показано ' + rows.length + ' из ' + matched + ' по выбранным критериям');
+    var html = rows.map(function (r) {
+      return '<tr>' +
+        '<td>' + esc(r.phone) + '</td>' +
+        '<td>' + esc(r.name || '—') + '</td>' +
+        '<td>' + esc(leadStatusLabels[r.status] || r.status) + '</td>' +
+        '<td>' + esc(r.attempts || 0) + '</td>' +
+        '<td>' + esc(r.agent_ext || '—') + '</td>' +
+        '<td>' + esc(r.updated_at || '') + '</td>' +
+        '</tr>';
+    }).join('');
+    $('#ss-pd-st-rows').html(html || '<tr><td colspan="6" class="ss-pd-muted">Нет данных</td></tr>');
+  }
+  function loadStats() {
+    if (!stat.campaignId) return;
+    if (!statsGroups().length) { toastErr('Выберите хотя бы одну группу'); return; }
+    var data = statsFilters();
+    data.limit = 200;
+    post('campaignStats', data, $('#ss-pd-st-apply')).done(function (res) {
+      if (!res || !res.success) { toastErr((res && res.message) || 'Ошибка'); return; }
+      paintStats(res.data || {});
+    }).fail(function () { toastErr('Ошибка запроса'); });
+  }
+  function csvCell(value) {
+    return '"' + String(value == null ? '' : value).replace(/"/g, '""') + '"';
+  }
+  function stamp() {
+    var d = new Date();
+    var p = function (n) { return (n < 10 ? '0' : '') + n; };
+    return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' + p(d.getHours()) + p(d.getMinutes());
+  }
+  function downloadCsv(text, filename) {
+    var blob = new Blob(['\uFEFF' + text], { type: 'text/csv;charset=utf-8;' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+  }
+  function exportStats() {
+    if (!stat.campaignId) return;
+    if (!statsGroups().length) { toastErr('Выберите хотя бы одну группу'); return; }
+    var data = statsFilters();
+    data.limit = 0;
+    post('campaignStats', data, $('#ss-pd-st-export')).done(function (res) {
+      if (!res || !res.success) { toastErr((res && res.message) || 'Ошибка'); return; }
+      var rows = (res.data && res.data.rows) || [];
+      if (!rows.length) { toastOk('Нет данных для экспорта'); return; }
+      var lines = [[
+        'ID', 'Телефон', 'Имя', 'Статус', 'Попыток', 'Оператор', 'Последняя ошибка',
+        'Создан', 'Обновлён', 'Соединён', 'Завершён'
+      ]];
+      rows.forEach(function (r) {
+        lines.push([
+          r.id, r.phone, r.name || '', leadStatusLabels[r.status] || r.status,
+          r.attempts || 0, r.agent_ext || '', r.last_error || '',
+          r.created_at || '', r.updated_at || '', r.connected_at || '', r.completed_at || ''
+        ]);
+      });
+      var csv = lines.map(function (line) {
+        return line.map(csvCell).join(';');
+      }).join('\r\n');
+      downloadCsv(csv, 'campaign-' + stat.campaignId + '-' + stamp() + '.csv');
+      toastOk('Экспортировано: ' + rows.length);
+    }).fail(function () { toastErr('Ошибка экспорта'); });
+  }
+
   function boot() {
     $('body').addClass('ss-pd-route');
     $('#page-header').hide();
@@ -506,6 +680,27 @@
         else toastErr((res && res.message) || 'Ошибка');
       });
     });
+
+    $(document).on('click', '.ss-pd-camp-stats', function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      openStats($(this).data('id'), $(this).closest('.ss-pd-camp').find('h3').text());
+    });
+    $(document).on('click', '.ss-pd-camp', function (e) {
+      if ($(e.target).closest('button, a, input, select, textarea').length) return;
+      openStats($(this).data('id'), $(this).find('h3').text());
+    });
+    $('#ss-pd-stats-close, #ss-pd-st-close').on('click', closeStats);
+    $('#ss-pd-stats').on('click', function (e) {
+      if (e.target === this) closeStats();
+    });
+    $('#ss-pd-st-apply').on('click', loadStats);
+    $('#ss-pd-st-reset').on('click', function () {
+      $('#ss-pd-st-from, #ss-pd-st-to, #ss-pd-st-q').val('');
+      $('#ss-pd-st-statuses input').prop('checked', true);
+      loadStats();
+    });
+    $('#ss-pd-st-export').on('click', exportStats);
 
     $('#ss-pd-start').on('click', function () {
       post('workerStart', { lab: '0' }, $(this)).done(function (res) {

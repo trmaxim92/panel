@@ -52,7 +52,9 @@ body:has(.ss-pd-page) #page-header.ui.header,
   border-radius: var(--ss-radius-card, 16px);
   box-shadow: var(--ss-shadow, 0 4px 20px rgba(0,0,0,.04));
   padding:16px 18px; margin-bottom:12px;
+  cursor:pointer;
 }
+.ss-pd-camp:hover { border-color: var(--ss-accent, #E53935); }
 .ss-pd-camp-top { display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; }
 .ss-pd-camp h3 { margin:0 0 6px !important; font-size:17px !important; color: var(--ss-text) !important; }
 .ss-pd-camp-meta { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
@@ -183,6 +185,19 @@ body.ss-pd-wiz-open { overflow: hidden; }
 }
 .ss-pd-preview-meta { margin:10px 0 6px; font-size:13px; color: var(--ss-muted); }
 .ss-pd-table-wrap { max-height: 220px; overflow:auto; border:1px solid var(--ss-border); border-radius:10px; }
+
+/* Campaign statistics modal */
+.ss-pd-stats { width: min(860px, 100%); }
+.ss-pd-stats-cards { display:grid; grid-template-columns: repeat(4, 1fr); gap:10px; margin-bottom:14px; }
+.ss-pd-stat { background:#F8FAFC; border:1px solid var(--ss-border, #E6E8EF); border-radius:12px; padding:12px 14px; }
+.ss-pd-stat span { display:block; color: var(--ss-muted); font-size:12px; }
+.ss-pd-stat b { display:block; margin-top:4px; font-size:24px; color: var(--ss-text); }
+.ss-pd-st-filters { display:flex; flex-wrap:wrap; gap:14px; margin-top:8px; }
+.ss-pd-st-filters .ss-pd-check { margin-top:0; }
+.ss-pd-st-table { max-height: 320px; }
+@media (max-width: 640px) {
+  .ss-pd-stats-cards { grid-template-columns: 1fr 1fr; }
+}
 #ss-pd-dnc-phones {
   width:100%; min-height:60px; border:1px solid var(--ss-border-input, #D8DBE6);
   border-radius: var(--ss-radius-ctl, 10px);

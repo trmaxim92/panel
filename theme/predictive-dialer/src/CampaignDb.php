@@ -744,6 +744,110 @@ final class CampaignDb
         return $out;
     }
 
+    /**
+     * Campaign totals for the statistics modal.
+     * АО = amd, НДЗ = noanswer/failed/retry, разговоры = connected/completed.
+     *
+     * @return array{by_status: array<string,int>, total:int, amd:int, ndz:int, talk:int}
+     */
+    public function campaignLeadSummary(int $campaignId, ?string $from = null, ?string $to = null, string $q = ''): array
+    {
+        [$where, $params] = $this->leadFilterWhere($campaignId, [], $from, $to, $q);
+        $st = $this->pdo->prepare("SELECT status, COUNT(*) AS c FROM leads WHERE $where GROUP BY status");
+        $st->execute($params);
+        $by = [];
+        foreach ($st->fetchAll() as $r) {
+            $by[(string)$r['status']] = (int)$r['c'];
+        }
+        return [
+            'by_status' => $by,
+            'total' => array_sum($by),
+            'amd' => $by['amd'] ?? 0,
+            'ndz' => ($by['noanswer'] ?? 0) + ($by['failed'] ?? 0) + ($by['retry'] ?? 0),
+            'talk' => ($by['connected'] ?? 0) + ($by['completed'] ?? 0),
+        ];
+    }
+
+    /** @param list<string> $statuses */
+    public function countCampaignLeads(
+        int $campaignId,
+        array $statuses = [],
+        ?string $from = null,
+        ?string $to = null,
+        string $q = ''
+    ): int {
+        [$where, $params] = $this->leadFilterWhere($campaignId, $statuses, $from, $to, $q);
+        $st = $this->pdo->prepare("SELECT COUNT(*) FROM leads WHERE $where");
+        $st->execute($params);
+        return (int)$st->fetchColumn();
+    }
+
+    /**
+     * @param list<string> $statuses
+     * @return list<array<string,mixed>>
+     */
+    public function listCampaignLeads(
+        int $campaignId,
+        array $statuses = [],
+        ?string $from = null,
+        ?string $to = null,
+        string $q = '',
+        int $limit = 200
+    ): array {
+        [$where, $params] = $this->leadFilterWhere($campaignId, $statuses, $from, $to, $q);
+        $sql = "SELECT id, phone, name, status, attempts, last_error, agent_ext,
+                       created_at, updated_at, connected_at, completed_at
+                FROM leads WHERE $where
+                ORDER BY updated_at DESC, id DESC";
+        if ($limit > 0) {
+            $sql .= ' LIMIT ' . max(1, $limit);
+        }
+        $st = $this->pdo->prepare($sql);
+        $st->execute($params);
+        return $st->fetchAll();
+    }
+
+    /**
+     * Shared WHERE clause for campaign lead filters.
+     *
+     * @param list<string> $statuses
+     * @return array{0:string,1:array<string,string|int>}
+     */
+    private function leadFilterWhere(
+        int $campaignId,
+        array $statuses,
+        ?string $from,
+        ?string $to,
+        string $q
+    ): array {
+        $allowed = ['new', 'dialing', 'connected', 'completed', 'noanswer', 'failed', 'retry', 'amd', 'dnc'];
+        $where = ['campaign_id = :cid'];
+        $params = [':cid' => $campaignId];
+        if ($from !== null && preg_match('/^\d{4}-\d{2}-\d{2}$/', $from)) {
+            $where[] = 'date(updated_at) >= :from';
+            $params[':from'] = $from;
+        }
+        if ($to !== null && preg_match('/^\d{4}-\d{2}-\d{2}$/', $to)) {
+            $where[] = 'date(updated_at) <= :to';
+            $params[':to'] = $to;
+        }
+        $statuses = array_values(array_intersect($statuses, $allowed));
+        if ($statuses !== []) {
+            $ph = [];
+            foreach ($statuses as $i => $status) {
+                $key = ':st' . $i;
+                $ph[] = $key;
+                $params[$key] = $status;
+            }
+            $where[] = 'status IN (' . implode(',', $ph) . ')';
+        }
+        if ($q !== '') {
+            $where[] = '(phone LIKE :q OR name LIKE :q)';
+            $params[':q'] = '%' . $q . '%';
+        }
+        return [implode(' AND ', $where), $params];
+    }
+
     public function resetStuckDialing(
         int $olderSeconds = 120,
         int $maxAttempts = 3,

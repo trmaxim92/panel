@@ -87,6 +87,69 @@ class PredictiveDialerController extends BaseController
         $this->view->message = '';
     }
 
+    public function campaignStatsAction(): void
+    {
+        $this->view->success = false;
+        $this->ensureModuleFiles();
+        $id = (int)$this->request->getPost('id');
+        if ($id <= 0) {
+            $this->view->message = 'Кампания не найдена';
+            return;
+        }
+        $db = $this->db();
+        $campaign = $db->getCampaign($id);
+        if (!$campaign) {
+            $this->view->message = 'Кампания не найдена';
+            return;
+        }
+        $from = $this->statDate('date_from');
+        $to = $this->statDate('date_to');
+        $q = trim((string)$this->request->getPost('q'));
+        $groups = json_decode((string)$this->request->getPost('statuses'), true);
+        $statuses = $this->statStatuses(is_array($groups) ? $groups : []);
+        $limitRaw = $this->request->getPost('limit');
+        $limit = $limitRaw === null ? 200 : (int)$limitRaw;
+        if ($limit < 0) {
+            $limit = 200;
+        }
+        // The UI sends 0 for "all rows"; cap it so a huge export cannot exhaust memory.
+        if ($limit === 0 || $limit > 50000) {
+            $limit = 50000;
+        }
+        $this->view->success = true;
+        $this->view->message = '';
+        $this->view->data = [
+            'campaign' => ['id' => $id, 'name' => (string)$campaign['name']],
+            'summary' => $db->campaignLeadSummary($id, $from, $to, $q),
+            'rows' => $db->listCampaignLeads($id, $statuses, $from, $to, $q, $limit),
+            'matched' => $db->countCampaignLeads($id, $statuses, $from, $to, $q),
+        ];
+    }
+
+    private function statDate(string $key): ?string
+    {
+        $value = trim((string)$this->request->getPost($key));
+        return preg_match('/^\d{4}-\d{2}-\d{2}$/', $value) ? $value : null;
+    }
+
+    /** @param array<int|string,mixed> $groups @return list<string> */
+    private function statStatuses(array $groups): array
+    {
+        $map = [
+            'amd' => ['amd'],
+            'ndz' => ['noanswer', 'failed', 'retry'],
+            'talk' => ['connected', 'completed'],
+        ];
+        $out = [];
+        foreach ($groups as $group) {
+            $key = (string)$group;
+            if (isset($map[$key])) {
+                $out = array_merge($out, $map[$key]);
+            }
+        }
+        return array_values(array_unique($out));
+    }
+
     public function previewImportAction(): void
     {
         $this->view->success = false;
