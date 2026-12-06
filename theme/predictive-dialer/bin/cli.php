@@ -34,16 +34,23 @@ $cfg = json_decode((string)file_get_contents($confPath), true, 512, JSON_THROW_O
 $cmd = $argv[1] ?? 'help';
 
 // Claim the worker lock before CampaignDb/schema so the admin UI can see the pid quickly.
+// flock() is atomic, unlike the previous check-then-write pid file (TOCTOU: two parallel
+// starts could both pass the check). The lock is held until this process exits.
+$workerLock = null;
 if ($cmd === 'run') {
-    if (is_file($pidFile)) {
-        $old = (int)trim((string)file_get_contents($pidFile));
-        if ($old > 0 && function_exists('posix_kill') && @posix_kill($old, 0)) {
-            fwrite(STDERR, "Already running pid=$old\n");
-            exit(1);
-        }
-    }
     if (!is_dir($dataDir)) {
         mkdir($dataDir, 0775, true);
+    }
+    $lockPath = $dataDir . '/worker.lock';
+    $workerLock = @fopen($lockPath, 'c');
+    if ($workerLock === false) {
+        fwrite(STDERR, "Cannot open worker lock: $lockPath\n");
+        exit(1);
+    }
+    if (!flock($workerLock, LOCK_EX | LOCK_NB)) {
+        $old = is_file($pidFile) ? trim((string)file_get_contents($pidFile)) : '?';
+        fwrite(STDERR, "Already running pid=$old (lock is held)\n");
+        exit(1);
     }
     file_put_contents($pidFile, (string)getmypid());
 }
@@ -246,6 +253,13 @@ TXT);
                         $lastMsg = $msg;
                     }
                     $lastTick = microtime(true);
+                    // Publish the status the panel shows — the UI must not query AMI itself.
+                    $snapFile = $dataDir . '/status.json';
+                    $snapTmp = $snapFile . '.tmp';
+                    $snapJson = json_encode($dialer->statusSnapshot(), JSON_UNESCAPED_UNICODE);
+                    if ($snapJson !== false && file_put_contents($snapTmp, $snapJson) !== false) {
+                        @rename($snapTmp, $snapFile);
+                    }
                     if ((int)($res['started'] ?? 0) > 0 && $wrap > 0) {
                         usleep($wrap * 200000);
                     }

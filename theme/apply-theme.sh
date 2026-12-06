@@ -8,9 +8,14 @@ THEME=$CSSDIR/skyscale-theme.css
 mkdir -p "$FONTDIR"
 
 # Local Manrope (CSP blocks fonts.googleapis.com)
-if [ ! -f "$FONTDIR/manrope-latin.woff2" ]; then
-  wget -q -O "$FONTDIR/manrope-latin.woff2" \
-    "https://fonts.gstatic.com/s/manrope/v20/xn7_YHE7xsMPPfBylUsDX8tTNw.woff2" || true
+# Variable font (wght 200-800), latin subset. Google's hashed URL expires,
+# so prefer jsDelivr and verify that a non-empty file was actually fetched.
+if [ ! -s "$FONTDIR/manrope-latin.woff2" ]; then
+  for url in \
+    "https://cdn.jsdelivr.net/npm/@fontsource-variable/manrope/files/manrope-latin-wght-normal.woff2" \
+    "https://cdn.jsdelivr.net/npm/@fontsource/manrope@5.0.0/files/manrope-latin-400-normal.woff2"; do
+    curl -fsSL -o "$FONTDIR/manrope-latin.woff2" "$url" && [ -s "$FONTDIR/manrope-latin.woff2" ] && break
+  done
 fi
 
 # Rebuild theme without remote @import

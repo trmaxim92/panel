@@ -11,11 +11,28 @@ require_once __DIR__ . '/OutboundRoute.php';
 final class AmdDialplan
 {
     private static bool $ready = false;
+    /** null = app_amd state was not verified in this process yet. */
+    private static ?bool $amdLoaded = null;
 
     /** Drop the in-process flag so the next call reinstalls after Asterisk restarts. */
     public static function invalidate(): void
     {
         self::$ready = false;
+        self::$amdLoaded = null;
+    }
+
+    /**
+     * Is app_amd loaded? Without it the bridge classifies every call as MACHINE,
+     * so callers must refuse to dial instead of burning the whole lead pool.
+     */
+    public static function amdAvailable(): bool
+    {
+        return self::$amdLoaded ?? true;
+    }
+
+    private static function checkAmdLoaded(): bool
+    {
+        return str_contains(self::cliText('module show like app_amd'), 'app_amd.so');
     }
 
     /**
@@ -69,6 +86,15 @@ final class AmdDialplan
         if (self::$ready) {
             return true;
         }
+        // Fast path: the runtime contexts are already installed (survives php-fpm
+        // request boundaries). A full install() runs ~60 asterisk commands.
+        if (self::dialplanCurrent()) {
+            if (self::$amdLoaded === null) {
+                self::$amdLoaded = self::checkAmdLoaded();
+            }
+            self::$ready = true;
+            return true;
+        }
         $logs = self::install();
         foreach ($logs as $row) {
             $cmd = (string)($row['cmd'] ?? '');
@@ -102,6 +128,13 @@ final class AmdDialplan
         $out = [];
         exec('asterisk -rx ' . escapeshellarg('module reload app_amd.so') . ' 2>&1', $out, $code);
         $logs[] = ['cmd' => 'module reload app_amd.so', 'code' => $code, 'out' => implode(' | ', $out)];
+
+        self::$amdLoaded = self::checkAmdLoaded();
+        $logs[] = [
+            'cmd' => 'check app_amd',
+            'code' => self::$amdLoaded ? 0 : 1,
+            'out' => self::$amdLoaded ? 'loaded' : 'app_amd.so is not loaded',
+        ];
         }
 
         // Priorities (avoid nested quotes — asterisk -rx strips them):
@@ -212,39 +245,25 @@ final class AmdDialplan
             }
         }
 
+        // Readable snapshot for reference. Built from the very commands above so it
+        // can never drift from what is actually installed.
         $snap = dirname(__DIR__) . '/asterisk/pred-bridge.conf';
-        $snapBody = "; Predictive dialer bridge contexts (reapplied by AmdDialplan::install)\n"
-            . "; Generated " . date('c') . "\n\n"
-            . "[pred-bridge-direct]\n"
-            . "exten => s,1,NoOp(pred-bridge-direct)\n"
-            . " same => n,Answer()\n"
-            . " same => n,GotoIf(\$[\${LEN(\${PRED_DIAL})}>0]?6:4)\n"
-            . " same => n,Queue(\${PRED_QUEUE},tT)\n"
-            . " same => n,Hangup()\n"
-            . " same => n,Dial(\${PRED_DIAL},30,tT)\n"
-            . " same => n,Hangup()\n\n"
-            . "[pred-bridge]\n"
-            . "exten => s,1,NoOp(pred-bridge-amd)\n"
-            . " same => n,Answer()\n"
-            . " same => n,AMD()\n"
-            . " same => n,GotoIf(\$[\${AMDSTATUS}=HUMAN]?10:5)\n"
-            . " same => n,GotoIf(\$[\${AMDSTATUS}=NOTSURE]?10:6)\n"
-            . " same => n,GotoIf(\$[\${AMDCAUSE:0:14}=INITIALSILENCE]?10:7)\n"
-            . " same => n,UserEvent(PredictiveAmd,LeadID:\${PREDICTIVE_LEAD_ID},Status:MACHINE,Cause:\${AMDCAUSE})\n"
-            . " same => n,Hangup()\n"
-            . " same => n,NoOp(amd-pad)\n"
-            . " same => n,GotoIf(\$[\${CHANNEL_EXISTS(\${CUT(CHANNEL,;,1)};1)}!=1]?7:11)\n"
-            . " same => n,UserEvent(PredictiveAmd,LeadID:\${PREDICTIVE_LEAD_ID},Status:HUMAN,Cause:\${AMDCAUSE})\n"
-            . " same => n,GotoIf(\$[\${LEN(\${PRED_DIAL})}>0]?15:13)\n"
-            . " same => n,Queue(\${PRED_QUEUE},tT)\n"
-            . " same => n,Hangup()\n"
-            . " same => n,Dial(\${PRED_DIAL},30,tT)\n"
-            . " same => n,Hangup()\n\n"
-            . "[pred-informant]\n"
-            . "exten => s,1,NoOp(pred-informant)\n"
-            . " same => n,Answer()\n"
-            . " same => n,Playback(hello-world)\n"
-            . " same => n,Hangup()\n";
+        $snapBody = "; Predictive dialer bridge contexts (installed via AMI by AmdDialplan::install)\n"
+            . "; Generated " . date('c') . "\n";
+        $currentCtx = '';
+        foreach ($cmds as $c) {
+            // Exten/priority cannot contain commas; the application part can.
+            if (!preg_match('/^dialplan add extension ([^\s,]+),(\d+),(.*) into (\S+)$/', $c, $m)) {
+                continue;
+            }
+            if ($m[4] !== $currentCtx) {
+                $snapBody .= "\n[" . $m[4] . "]\n";
+                $currentCtx = $m[4];
+            }
+            $snapBody .= $m[2] === '1'
+                ? 'exten => ' . $m[1] . ',1,' . $m[3] . "\n"
+                : ' same => n,' . $m[3] . "\n";
+        }
         @file_put_contents($snap, $snapBody);
         $logs[] = ['cmd' => 'snapshot', 'code' => 0, 'out' => $snap];
 

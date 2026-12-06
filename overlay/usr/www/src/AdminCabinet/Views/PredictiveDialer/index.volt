@@ -29,6 +29,9 @@
         {% else %}
         <span class="ss-pd-pill is-ok" id="ss-pd-ami">AMI: ок</span>
         {% endif %}
+        {% if status['campaign_paused'] %}
+        <span class="ss-pd-pill is-bad" id="ss-pd-pause">Пауза: набор остановлен</span>
+        {% endif %}
         <button type="button" class="ui mini button" id="ss-pd-refresh"><i class="sync icon"></i></button>
         <button type="button" class="ui mini positive button" id="ss-pd-start"><i class="play icon"></i> Воркер</button>
         <button type="button" class="ui mini negative button" id="ss-pd-stop"><i class="stop icon"></i></button>
@@ -179,7 +182,7 @@
                 </div>
                 <label class="ss-pd-label">Менеджеры в очереди</label>
                 <div class="ss-pd-members" id="wiz-members"><span class="ss-pd-muted">Выберите очередь…</span></div>
-                <div class="ss-pd-three">
+                <div class="ss-pd-two">
                     <div>
                         <label class="ss-pd-label">Одновременных</label>
                         <input type="number" id="wiz-maxc" class="ss-pd-input" min="1" max="20" value="3">
@@ -188,9 +191,15 @@
                         <label class="ss-pd-label">Попыток</label>
                         <input type="number" id="wiz-attempts" class="ss-pd-input" min="1" max="10" value="3">
                     </div>
+                </div>
+                <div class="ss-pd-two">
                     <div>
                         <label class="ss-pd-label">Пауза повтора (мин)</label>
                         <input type="number" id="wiz-retry" class="ss-pd-input" min="1" max="1440" value="30">
+                    </div>
+                    <div>
+                        <label class="ss-pd-label">Постобработка (сек)</label>
+                        <input type="number" id="wiz-wrapup" class="ss-pd-input" min="0" max="600" value="3">
                     </div>
                 </div>
                 <div class="ss-pd-two">
@@ -392,6 +401,7 @@
     fd.append('max_concurrent', $('#wiz-maxc').val());
     fd.append('max_attempts', $('#wiz-attempts').val());
     fd.append('retry_delay_minutes', $('#wiz-retry').val());
+    fd.append('wrapup_seconds', $('#wiz-wrapup').val());
     fd.append('caller_id', $('#wiz-cid').val());
     fd.append('caller_name', $('#wiz-cname').val());
     fd.append('amd_enabled', $('#wiz-amd').is(':checked') ? '1' : '0');

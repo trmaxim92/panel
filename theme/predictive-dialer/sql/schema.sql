@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS campaigns (
   max_attempts INTEGER NOT NULL DEFAULT 3,
   retry_delay_minutes INTEGER NOT NULL DEFAULT 30,
   ring_timeout_ms INTEGER NOT NULL DEFAULT 35000,
+  wrapup_seconds INTEGER NOT NULL DEFAULT 3,
   caller_id TEXT,
   caller_name TEXT,
   amd_enabled INTEGER NOT NULL DEFAULT 0,

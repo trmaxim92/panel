@@ -135,8 +135,11 @@ class AmiClient
     }
 
     /**
-     * Count agents ready to take a call (AMI QueueStatus).
-     * Status 1 = Not in use. Skips paused members.
+     * Count agents ready to take a call.
+     *
+     * QueueMember.Status is the device state of the member interface and lies for
+     * Local/<ext> members (reports "not in use" while the phone is busy), so the
+     * member list comes from QueueStatus and the state is taken from the hint.
      */
     public function countFreeQueueMembers(string $queue): int
     {
@@ -151,7 +154,7 @@ class AmiClient
         if (($resp['Response'] ?? '') !== 'Success') {
             throw new \RuntimeException('QueueStatus failed: ' . ($resp['Message'] ?? 'unknown'));
         }
-        $free = 0;
+        $members = [];
         $kept = [];
         $deadline = microtime(true) + 4.0;
         while (microtime(true) < $deadline) {
@@ -174,13 +177,24 @@ class AmiClient
             if (!empty($msg['Paused']) && (string)$msg['Paused'] !== '0') {
                 continue;
             }
-            // Asterisk device status: 1 = Not in use
-            if ((string)($msg['Status'] ?? '') === '1') {
-                $free++;
+            $location = (string)($msg['StateInterface'] ?? $msg['Location'] ?? $msg['Name'] ?? '');
+            if (preg_match('/(?:^|\/)(\d{2,6})(?:@|$)/', $location, $m)) {
+                $members[$m[1]] = true;
             }
         }
         if ($kept !== []) {
             $this->eventBuffer = array_merge($kept, $this->eventBuffer);
+        }
+        $free = 0;
+        foreach (array_keys($members) as $ext) {
+            $state = $this->send([
+                'Action' => 'ExtensionState',
+                'Exten' => (string)$ext,
+                'Context' => 'internal-hints',
+            ], 3.0);
+            if ((string)($state['Status'] ?? '') === '0') {
+                $free++;
+            }
         }
         return $free;
     }

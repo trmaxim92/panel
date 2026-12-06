@@ -20,5 +20,6 @@
   "amd_enabled": false,
   "campaign_paused": false,
   "lab_mode": false,
-  "force_free_agents": 0
+  "force_free_agents": 0,
+  "worker_autostart": true
 }

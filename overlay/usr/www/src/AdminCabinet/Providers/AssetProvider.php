@@ -1046,6 +1046,38 @@ class AssetProvider implements ServiceProviderInterface
      */
 
     /**
+     * Makes assets for the ActiveCalls controller (SkyScale ATC)
+     *
+     * @param string $action
+     */
+    private function makeActiveCallsAssets(string $action): void
+    {
+        if ($action !== 'index') {
+            return;
+        }
+
+        // Static assets are cached for days; tie ?ver= to file mtimes so a
+        // deployed change is picked up without a manual hard reload.
+        $stamp = 0;
+        foreach ([
+            appPath('sites/admin-cabinet/assets/js/pbx/ActiveCalls/active-calls.js'),
+            appPath('sites/admin-cabinet/assets/css/ActiveCalls/active-calls.css'),
+        ] as $file) {
+            if (is_file($file)) {
+                $stamp = max($stamp, (int)filemtime($file));
+            }
+        }
+        if ($stamp > 0) {
+            $this->manager->setVersion((string)$stamp);
+        }
+
+        $this->semanticCollectionCSS
+            ->addCss('css/ActiveCalls/active-calls.css', true);
+
+        $this->footerCollectionJS->addJs('js/pbx/ActiveCalls/active-calls.js', true);
+    }
+
+    /**
      * Makes assets for the Dashboard controller (SkyScale ATC)
      *
      * @param string $action
@@ -1059,8 +1091,8 @@ class AssetProvider implements ServiceProviderInterface
             $this->semanticCollectionJS
                 ->addJS('js/vendor/moment/moment.min.js', true);
 
-            $this->footerCollectionJS
-                ->addJs('js/pbx/Dashboard/dashboard-index.js', true);
+            $this->footerCollectionJS->addJs('js/pbx/Dashboard/dashboard-stats.js', true);
+            $this->footerCollectionJS->addJs('js/pbx/Dashboard/dashboard-index.js', true);
         }
     }
 

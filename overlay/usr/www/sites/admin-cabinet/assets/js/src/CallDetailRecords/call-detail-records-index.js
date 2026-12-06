@@ -566,30 +566,30 @@ const callDetailRecords = {
 
         // Initialize the Search component AFTER DataTable is created (if search UI exists)
         if (callDetailRecords.$searchCDRInput.length && $('#search-icon').length) {
-            callDetailRecords.$searchCDRInput.search({
-                minCharacters: 0,
-                searchOnFocus: false,
-                searchFields: ['title'],
-                showNoResults: false,
-                source: [
-                    { title: globalTranslate.cdr_SearchBySourceNumber, value: 'src:' },
-                    { title: globalTranslate.cdr_SearchByDestNumber, value: 'dst:' },
-                    { title: globalTranslate.cdr_SearchByDID, value: 'did:' },
-                    { title: globalTranslate.cdr_SearchByLinkedID, value: 'linkedid:' },
-                    { title: globalTranslate.cdr_SearchByCustomPhrase, value: '' },
-                ],
-                onSelect: function(result, response) {
-                    callDetailRecords.$globalSearch.val(result.value);
-                    callDetailRecords.$searchCDRInput.search('hide results');
-                    return false;
-                }
-            });
+        callDetailRecords.$searchCDRInput.search({
+            minCharacters: 0,
+            searchOnFocus: false,
+            searchFields: ['title'],
+            showNoResults: false,
+            source: [
+                { title: globalTranslate.cdr_SearchBySourceNumber, value: 'src:' },
+                { title: globalTranslate.cdr_SearchByDestNumber, value: 'dst:' },
+                { title: globalTranslate.cdr_SearchByDID, value: 'did:' },
+                { title: globalTranslate.cdr_SearchByLinkedID, value: 'linkedid:' },
+                { title: globalTranslate.cdr_SearchByCustomPhrase, value: '' },
+            ],
+            onSelect: function(result, response) {
+                callDetailRecords.$globalSearch.val(result.value);
+                callDetailRecords.$searchCDRInput.search('hide results');
+                return false;
+            }
+        });
 
-            // Start the search when you click on the icon
-            $('#search-icon').on('click', function() {
-                callDetailRecords.$globalSearch.focus();
-                callDetailRecords.$searchCDRInput.search('query');
-            });
+        // Start the search when you click on the icon
+        $('#search-icon').on('click', function() {
+            callDetailRecords.$globalSearch.focus();
+            callDetailRecords.$searchCDRInput.search('query');
+        });
         }
 
         // Event listener to save the user's page length selection and update the table
@@ -1260,7 +1260,7 @@ const callDetailRecords = {
                 { hasRecords: true, earliestDate: startDate, latestDate: endDate },
             );
 
-            callDetailRecords.hasCDRRecords = true;
+                callDetailRecords.hasCDRRecords = true;
             $('#cdr-filters-panel').show();
             callDetailRecords.$cdrTable.show();
             callDetailRecords.$emptyDatabasePlaceholder.hide();
@@ -1638,8 +1638,8 @@ const callDetailRecords = {
             parentEl: 'body',
             opens: 'left',
             locale: {
-                format: 'DD/MM/YYYY',
-                separator: ' - ',
+            format: 'DD/MM/YYYY',
+            separator: ' - ',
                 applyLabel: (globalTranslate && globalTranslate.cal_ApplyBtn) || 'OK',
                 cancelLabel: (globalTranslate && globalTranslate.cal_CancelBtn) || 'Отмена',
                 fromLabel: (globalTranslate && globalTranslate.cal_from) || 'С',
@@ -1647,7 +1647,7 @@ const callDetailRecords = {
                 customRangeLabel: (globalTranslate && globalTranslate.cal_CustomPeriod) || 'Период',
                 daysOfWeek: locDays,
                 monthNames: locMonths,
-                firstDay: 1,
+            firstDay: 1,
             },
         };
 
@@ -1695,7 +1695,7 @@ const callDetailRecords = {
         }
         callDetailRecords.dataTable.search(text || '').draw();
         if (callDetailRecords.$globalSearch && callDetailRecords.$globalSearch.length) {
-            callDetailRecords.$globalSearch.closest('div').addClass('loading');
+        callDetailRecords.$globalSearch.closest('div').addClass('loading');
         }
     },
 };

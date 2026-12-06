@@ -121,6 +121,11 @@ class PredictiveDialerController extends BaseController
         }
         $mode = (string)$this->request->getPost('mode');
         $queue = trim((string)$this->request->getPost('queue'));
+        // A campaign without a real queue dials into Queue('') — the client hears silence.
+        if ($queue === '' || !in_array($queue, array_column($this->loadQueues(), 'uniqid'), true)) {
+            $this->view->message = 'Выберите существующую очередь — без неё кампания не сможет звонить';
+            return;
+        }
         $membersRaw = (string)$this->request->getPost('members');
         $members = json_decode($membersRaw, true);
         if (!is_array($members)) {
@@ -144,6 +149,9 @@ class PredictiveDialerController extends BaseController
             $schedule['end'] = $end;
         }
 
+        $wrapupRaw = $this->request->getPost('wrapup_seconds');
+        $wrapup = ($wrapupRaw === null || $wrapupRaw === '') ? 3 : max(0, min(600, (int)$wrapupRaw));
+
         $payload = [
             'name' => $name,
             'mode' => $mode,
@@ -155,6 +163,7 @@ class PredictiveDialerController extends BaseController
             'max_attempts' => (int)$this->request->getPost('max_attempts'),
             'retry_delay_minutes' => (int)$this->request->getPost('retry_delay_minutes'),
             'ring_timeout_ms' => max(20000, min(120000, (int)$this->request->getPost('ring_timeout_ms') ?: 35000)),
+            'wrapup_seconds' => $wrapup,
             'caller_id' => preg_replace('/\D+/', '', (string)$this->request->getPost('caller_id')) ?? '',
             'caller_name' => trim((string)$this->request->getPost('caller_name')),
             'amd_enabled' => (string)$this->request->getPost('amd_enabled') === '1' || $mode === 'robot',
@@ -169,7 +178,7 @@ class PredictiveDialerController extends BaseController
             }
             if ($payload['amd_enabled'] || $mode === 'robot' || $mode === 'informant') {
                 $this->requireDialer();
-                \PredictiveDialerDev\AmdDialplan::install();
+                \PredictiveDialerDev\AmdDialplan::ensure();
             }
             // Sync global queue default to this campaign for worker AMI checks
             $cfg = $this->loadConfig();
@@ -220,7 +229,7 @@ class PredictiveDialerController extends BaseController
                 $this->saveConfig($cfg);
                 if ($cfg['amd_enabled']) {
                     $this->requireDialer();
-                    \PredictiveDialerDev\AmdDialplan::install();
+                    \PredictiveDialerDev\AmdDialplan::ensure();
                 }
             }
             // auto-start worker if not running
@@ -245,6 +254,11 @@ class PredictiveDialerController extends BaseController
         }
         $this->ensureModuleFiles();
         $id = (int)$this->request->getPost('id');
+        $inflight = $this->db()->countInFlight($id);
+        if ($inflight > 0) {
+            $this->view->message = "Нельзя удалить: {$inflight} активных звонков. Дождитесь завершения.";
+            return;
+        }
         $ok = $this->db()->deleteCampaign($id);
         $this->view->success = $ok;
         $this->view->message = $ok ? 'Кампания удалена' : 'Не найдена';
@@ -275,7 +289,8 @@ class PredictiveDialerController extends BaseController
             }
         }
         $this->view->success = true;
-        $this->view->message = "Добавлено: {$added}" . ($skipped ? ", пропущено: {$skipped}" : '');
+        $this->view->message = "Добавлено: {$added}" . ($skipped ? ", пропущено: {$skipped}" : '')
+            . ($db->hasCampaigns() ? '. Общий пул не прозванивается при наличии кампаний — загружайте базу в кампанию' : '');
         $this->view->data = ['added' => $added, 'skipped' => $skipped, 'leads' => $db->countByStatus()];
     }
 
@@ -304,7 +319,8 @@ class PredictiveDialerController extends BaseController
         }
         $res = $this->db()->importText($raw);
         $this->view->success = true;
-        $this->view->message = "CSV: добавлено {$res['added']}, пропущено {$res['skipped']}, неверных {$res['invalid']}";
+        $this->view->message = "CSV: добавлено {$res['added']}, пропущено {$res['skipped']}, неверных {$res['invalid']}"
+            . ($this->db()->hasCampaigns() ? '. Общий пул не прозванивается при наличии кампаний' : '');
         $this->view->data = $res + ['status' => $this->buildStatus($this->loadConfig())];
     }
 
@@ -322,30 +338,48 @@ class PredictiveDialerController extends BaseController
         $invalid = 0;
         $hung = 0;
         $cfg = $this->loadConfig();
-        foreach (preg_split('/[\s,;]+/', $raw) ?: [] as $p) {
-            $p = trim((string)$p);
-            if ($p === '') {
-                continue;
+        $db = $this->db();
+        $this->requireDialer();
+        // One AMI connection for the whole batch, not one per phone.
+        $ami = null;
+        $dialer = null;
+        try {
+            $ami = new \PredictiveDialerDev\AmiClient($cfg['ami'] ?? []);
+            $ami->connect();
+            $dialer = new \PredictiveDialerDev\Dialer($cfg, $db, $ami);
+        } catch (\Throwable $e) {
+            $ami = null;
+        }
+        try {
+            foreach (preg_split('/[\s,;]+/', $raw) ?: [] as $p) {
+                $p = trim((string)$p);
+                if ($p === '') {
+                    continue;
+                }
+                if ($dialer !== null) {
+                    try {
+                        $res = $dialer->enforceDnc($p, $reason);
+                        if (!empty($res['ok'])) {
+                            $added++;
+                            $hung += count($res['hungup'] ?? []);
+                        } else {
+                            $invalid++;
+                        }
+                        continue;
+                    } catch (\Throwable $e) {
+                        // AMI dropped mid-batch — fall back to the database only.
+                        $dialer = null;
+                    }
+                }
+                if ($db->addDnc($p, $reason)) {
+                    $added++;
+                } else {
+                    $invalid++;
+                }
             }
-            try {
-                $this->requireDialer();
-                $ami = new \PredictiveDialerDev\AmiClient($cfg['ami'] ?? []);
-                $ami->connect();
-                $dialer = new \PredictiveDialerDev\Dialer($cfg, $this->db(), $ami);
-                $res = $dialer->enforceDnc($p, $reason);
+        } finally {
+            if ($ami !== null) {
                 $ami->disconnect();
-                if (!empty($res['ok'])) {
-                    $added++;
-                    $hung += count($res['hungup'] ?? []);
-                } else {
-                    $invalid++;
-                }
-            } catch (\Throwable $e) {
-                if ($this->db()->addDnc($p, $reason)) {
-                    $added++;
-                } else {
-                    $invalid++;
-                }
             }
         }
         $this->view->success = true;
@@ -453,7 +487,7 @@ class PredictiveDialerController extends BaseController
             $this->saveConfig($cfg);
             if ($cfg['amd_enabled']) {
                 $this->requireDialer();
-                \PredictiveDialerDev\AmdDialplan::install();
+                \PredictiveDialerDev\AmdDialplan::ensure();
             }
         } catch (\Throwable $e) {
             $this->view->message = 'Не удалось сохранить: ' . $e->getMessage();
@@ -539,6 +573,8 @@ class PredictiveDialerController extends BaseController
         $this->ensureModuleFiles();
         $pidFile = self::MODULE_DIR . '/data/worker.pid';
         $logFile = self::MODULE_DIR . '/data/worker.log';
+        // Explicit Start re-enables the cron keepalive after a Stop.
+        $this->setWorkerAutostart(true);
         if ($this->workerPid($pidFile)) {
             $this->view->message = 'Воркер уже запущен';
             return;
@@ -565,6 +601,8 @@ class PredictiveDialerController extends BaseController
         }
         $pidFile = self::MODULE_DIR . '/data/worker.pid';
         $pid = $this->workerPid($pidFile);
+        // Stop is a deliberate intent: cron must not bring the worker back.
+        $this->setWorkerAutostart(false);
         @unlink($pidFile);
         if ($pid && function_exists('posix_kill')) {
             @posix_kill($pid, 15);
@@ -629,29 +667,20 @@ class PredictiveDialerController extends BaseController
     private function buildStatus(array $cfg): array
     {
         $db = $this->db();
-        $free = null;
+        foreach ($db->listRunnableCampaigns() as $camp) {
+            if (!empty($camp['queue'])) {
+                $cfg['queue'] = (string)$camp['queue'];
+            }
+        }
+        $pid = $this->workerPid(self::MODULE_DIR . '/data/worker.pid');
+        // The worker counts free agents (queue members + hints) and publishes a
+        // snapshot. When the worker is stopped there is no snapshot — ask AMI
+        // directly so the panel still shows how many operators are free.
+        $snap = $this->workerStatus();
+        $free = $snap['free_agents'] ?? null;
         $amiErr = null;
-        try {
-            $this->requireDialer();
-            $ami = new \PredictiveDialerDev\AmiClient($cfg['ami'] ?? []);
-            $ami->connect();
-            $running = $db->listRunnableCampaigns();
-            $members = [];
-            foreach ($running as $camp) {
-                foreach ($camp['members'] ?? [] as $member) {
-                    $members[] = $member;
-                }
-                if (!empty($camp['queue'])) {
-                    $cfg['queue'] = (string)$camp['queue'];
-                }
-            }
-            if ($members !== []) {
-                $cfg['pred_members'] = $members;
-            }
-            $free = (new \PredictiveDialerDev\Dialer($cfg, $db, $ami))->freeAgents();
-            $ami->disconnect();
-        } catch (\Throwable $e) {
-            $amiErr = $e->getMessage();
+        if ($free === null) {
+            [$free, $amiErr] = $this->freeAgentsNow($cfg);
         }
         return [
             'leads' => $db->countByStatus(),
@@ -660,7 +689,7 @@ class PredictiveDialerController extends BaseController
             'ami_error' => $amiErr,
             'queue' => $cfg['queue'] ?? '',
             'lab_mode' => !empty($cfg['lab_mode']),
-            'worker_pid' => $this->workerPid(self::MODULE_DIR . '/data/worker.pid'),
+            'worker_pid' => $pid,
             'max_concurrent' => $cfg['max_concurrent'] ?? 1,
             'caller_id' => $cfg['caller_id'] ?? '',
             'caller_name' => $cfg['caller_name'] ?? '',
@@ -675,6 +704,44 @@ class PredictiveDialerController extends BaseController
             'worker_log' => $this->tailLog(self::MODULE_DIR . '/data/worker.log', 40),
             'campaigns' => $this->safeCampaigns(),
         ];
+    }
+
+    /** @return array{0:?int,1:?string} Free operator count and AMI error, if any. */
+    private function freeAgentsNow(array $cfg): array
+    {
+        $ami = null;
+        try {
+            $this->requireDialer();
+            $ami = new \PredictiveDialerDev\AmiClient($cfg['ami'] ?? []);
+            $ami->connect();
+            $dialer = new \PredictiveDialerDev\Dialer($cfg, $this->db(), $ami);
+            return [$dialer->freeAgents(), null];
+        } catch (\Throwable $e) {
+            return [null, $e->getMessage()];
+        } finally {
+            if ($ami !== null) {
+                $ami->disconnect();
+            }
+        }
+    }
+
+    /** @return array<string,mixed>|null Fresh status snapshot published by the worker. */
+    private function workerStatus(): ?array
+    {
+        $path = self::MODULE_DIR . '/data/status.json';
+        if (!is_file($path)) {
+            return null;
+        }
+        try {
+            $snap = json_decode((string)file_get_contents($path), true, 512, JSON_THROW_ON_ERROR);
+        } catch (\Throwable $e) {
+            return null;
+        }
+        // A long ring (up to 120 s) delays the worker loop, so allow a wide window.
+        if (!is_array($snap) || (int)($snap['ts'] ?? 0) < time() - 45) {
+            return null;
+        }
+        return $snap;
     }
 
     /** @return list<array<string,mixed>> */
@@ -748,41 +815,24 @@ class PredictiveDialerController extends BaseController
     {
         $pidFile = self::MODULE_DIR . '/data/worker.pid';
         $logFile = self::MODULE_DIR . '/data/worker.log';
-        if ($this->workerPid($pidFile)) {
-            return $this->workerPid($pidFile);
+        $pid = $this->workerPid($pidFile);
+        if ($pid !== null) {
+            return $pid;
         }
         $cli = escapeshellarg(self::MODULE_DIR . '/bin/cli.php');
         $args = 'run' . ($lab ? ' --lab' : '');
-        $cmd = sprintf(
-            'nohup php %s %s >> %s 2>&1 & echo $!',
-            $cli,
-            $args,
-            escapeshellarg($logFile)
-        );
-        $shellPid = (int)trim((string)shell_exec($cmd));
-        // cli.php writes pid after bootstrap; wait longer than schema/AMI connect.
+        $cmd = sprintf('nohup php %s %s >> %s 2>&1 &', $cli, $args, escapeshellarg($logFile));
+        // The single-instance guard lives in cli.php (atomic flock). A parallel start
+        // exits by itself, so here we only wait for the worker to publish its pid.
+        shell_exec($cmd);
         $deadline = microtime(true) + 5.0;
         do {
             $pid = $this->workerPid($pidFile);
-            if ($pid) {
+            if ($pid !== null) {
                 return $pid;
-            }
-            if ($shellPid > 0 && function_exists('posix_kill') && @posix_kill($shellPid, 0)) {
-                // Process lives but pidfile not ready yet — keep waiting.
-            } elseif ($shellPid > 0 && microtime(true) > $deadline - 0.5) {
-                break;
             }
             usleep(150000);
         } while (microtime(true) < $deadline);
-
-        $pid = $this->workerPid($pidFile);
-        if ($pid) {
-            return $pid;
-        }
-        if ($shellPid > 0 && function_exists('posix_kill') && @posix_kill($shellPid, 0)) {
-            @file_put_contents($pidFile, (string)$shellPid);
-            return $shellPid;
-        }
         return null;
     }
 
@@ -852,6 +902,21 @@ class PredictiveDialerController extends BaseController
         return $pid;
     }
 
+    /** Persist the "start automatically" intent used by bin/ensure-worker.sh. */
+    private function setWorkerAutostart(bool $on): void
+    {
+        $cfg = $this->loadConfig();
+        if (($cfg['worker_autostart'] ?? true) === $on) {
+            return;
+        }
+        $cfg['worker_autostart'] = $on;
+        try {
+            $this->saveConfig($cfg);
+        } catch (\Throwable $e) {
+            // Read-only conf.json must not break Start/Stop.
+        }
+    }
+
     private function db(): \PredictiveDialerDev\CampaignDb
     {
         $this->requireDialer();
@@ -891,6 +956,8 @@ class PredictiveDialerController extends BaseController
             'campaign_paused' => false,
             'lab_mode' => false,
             'force_free_agents' => 0,
+            // cron keepalive (bin/ensure-worker.sh) restores the worker after a restart
+            'worker_autostart' => true,
         ];
         if (!is_file($path)) {
             return $defaults;

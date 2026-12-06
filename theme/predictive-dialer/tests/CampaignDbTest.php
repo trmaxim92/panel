@@ -34,6 +34,12 @@ final class CampaignDbTest
         $this->testDuplicateBlockedWhileRetryOrConnected();
         $this->testCountInFlight();
         $this->testSecondFinishDoesNotResetRetry();
+        $this->testSchemaVersionStamped();
+        $this->testTransactionRollsBackOnFailure();
+        $this->testListCampaignsAggregatesLeads();
+        $this->testResetStuckHonoursCampaignLimits();
+        $this->testCountUnassignedInFlight();
+        $this->testDeleteCampaignRefusedWhileInFlight();
     }
 
     private function testNormalizePhone(): void
@@ -211,5 +217,127 @@ final class CampaignDbTest
         $again = $this->db->finishDialAttempt($id, 'noanswer', 'second', null, 3, 30);
         Assert::same('retry', $again, 'already waiting');
         Assert::same('first', $this->db->getLead($id)['last_error'] ?? null, 'retry reason is not rewritten');
+    }
+
+    private function testSchemaVersionStamped(): void
+    {
+        $pdo = new PDO('sqlite:' . $this->dbPath);
+        $version = (int)$pdo->query('PRAGMA user_version')->fetchColumn();
+        Assert::true($version > 0, 'schema version is stamped (migrations run once)');
+    }
+
+    private function testTransactionRollsBackOnFailure(): void
+    {
+        $dbPath = sys_get_temp_dir() . '/pd_tx_' . bin2hex(random_bytes(3)) . '.db';
+        $db = new CampaignDb($dbPath);
+        $id = (int)$db->addPhoneReturnId('79005550001');
+
+        $ref = new ReflectionClass(CampaignDb::class);
+        $tx = $ref->getMethod('transaction');
+        $tx->setAccessible(true);
+
+        $threw = false;
+        try {
+            $tx->invoke($db, static function (): void {
+                throw new RuntimeException('boom');
+            });
+        } catch (RuntimeException $e) {
+            $threw = true;
+        }
+        Assert::true($threw, 'transaction rethrows the original exception');
+
+        // A dangling BEGIN IMMEDIATE would lock the database for the second connection.
+        $pdo2 = new PDO('sqlite:' . $dbPath);
+        $pdo2->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+        $writable = true;
+        try {
+            $pdo2->exec("UPDATE leads SET name='after-rollback' WHERE id=" . $id);
+        } catch (Throwable $e) {
+            $writable = false;
+        }
+        Assert::true($writable, 'no dangling transaction lock after rollback');
+        Assert::same('after-rollback', $db->getLead($id)['name'] ?? null, 'row is readable after rollback');
+
+        @unlink($dbPath);
+    }
+
+    private function testListCampaignsAggregatesLeads(): void
+    {
+        $dbPath = sys_get_temp_dir() . '/pd_lc_' . bin2hex(random_bytes(3)) . '.db';
+        $db = new CampaignDb($dbPath);
+        $c1 = $db->createCampaign(['name' => 'A', 'max_attempts' => 3]);
+        $c2 = $db->createCampaign(['name' => 'B']);
+        $db->addPhoneReturnId('79006660001', null, $c1);
+        $db->addPhoneReturnId('79006660002', null, $c1);
+        $db->addPhoneReturnId('79006660003', null, $c2);
+
+        $byId = [];
+        foreach ($db->listCampaigns() as $row) {
+            $byId[(int)$row['id']] = $row;
+        }
+        Assert::same(2, (int)($byId[$c1]['leads_total'] ?? -1), 'campaign A leads_total');
+        Assert::same(1, (int)($byId[$c2]['leads_total'] ?? -1), 'campaign B leads_total');
+        Assert::same(2, (int)($byId[$c1]['leads']['new'] ?? 0), 'campaign A new count');
+        @unlink($dbPath);
+    }
+
+    private function testResetStuckHonoursCampaignLimits(): void
+    {
+        $dbPath = sys_get_temp_dir() . '/pd_stuck_' . bin2hex(random_bytes(3)) . '.db';
+        $db = new CampaignDb($dbPath);
+        $campaign = $db->createCampaign(['name' => 'Strict', 'max_attempts' => 1]);
+        $id = (int)$db->addPhoneReturnId('79007770001', null, $campaign);
+        $db->claimById($id); // attempts=1
+
+        $pdo = new PDO('sqlite:' . $dbPath);
+        $pdo->exec("UPDATE leads SET updated_at=datetime('now','-10 minutes') WHERE id=" . $id);
+
+        // Defaults (3/30) must NOT override the campaign's own max_attempts=1.
+        $n = $db->resetStuckDialing(60, 3, 30);
+        Assert::true($n >= 1, 'stuck lead processed');
+        Assert::same(
+            'noanswer',
+            $db->getLead($id)['status'] ?? null,
+            'campaign max_attempts=1 → terminal noanswer (not retry)'
+        );
+        @unlink($dbPath);
+    }
+
+    private function testCountUnassignedInFlight(): void
+    {
+        $dbPath = sys_get_temp_dir() . '/pd_unassigned_' . bin2hex(random_bytes(3)) . '.db';
+        $db = new CampaignDb($dbPath);
+        $camp = $db->createCampaign(['name' => 'U', 'queue' => 'QUEUE-U']);
+        $ringing = (int)$db->addPhoneReturnId('79009990001', null, $camp);
+        $talking = (int)$db->addPhoneReturnId('79009990002', null, $camp);
+        $db->claimById($ringing);
+        $db->claimById($talking);
+        $db->mark($talking, 'connected', null, 'Local/t;2');
+        $db->setReserved($talking, '204');
+
+        Assert::same(2, $db->countInFlight(), 'ringing + talking both occupy a slot');
+        Assert::same(1, $db->countUnassignedInFlight(), 'only the ringing lead waits for an operator');
+        Assert::same(1, $db->countUnassignedInFlight($camp), 'campaign scope');
+        Assert::same(1, $db->countUnassignedInFlightOnQueue('QUEUE-U'), 'queue scope');
+        Assert::same(0, $db->countUnassignedInFlightOnQueue('QUEUE-OTHER'), 'other queue is not affected');
+        @unlink($dbPath);
+    }
+
+    private function testDeleteCampaignRefusedWhileInFlight(): void
+    {
+        $dbPath = sys_get_temp_dir() . '/pd_del_' . bin2hex(random_bytes(3)) . '.db';
+        $db = new CampaignDb($dbPath);
+        $camp = $db->createCampaign(['name' => 'Del', 'queue' => 'QUEUE-DEL']);
+        $id = (int)$db->addPhoneReturnId('79008887771', null, $camp);
+        $db->claimById($id);
+
+        Assert::same(false, $db->deleteCampaign($camp), 'campaign with a dialing lead is not deleted');
+        Assert::notNull($db->getCampaign($camp), 'campaign still exists');
+        Assert::notNull($db->getLead($id), 'lead survives the refused delete');
+
+        $db->completeLead($id);
+        Assert::same(true, $db->deleteCampaign($camp), 'idle campaign is deleted');
+        Assert::same(null, $db->getLead($id), 'leads are removed with the campaign');
+        @unlink($dbPath);
     }
 }

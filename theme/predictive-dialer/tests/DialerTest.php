@@ -74,6 +74,10 @@ final class DialerTest
         $this->testMachineOverridesMissedOperator();
         $this->testWrapSurvives();
         $this->testOperatorLegHangupDoesNotCloseLead();
+        $this->testActiveCallDoesNotFreezeOperatorSlot();
+        $this->testSharedQueueWithMembersDoesNotOverdial();
+        $this->testFreeMembersUseHintsNotQueueStatus();
+        $this->testStatusSnapshot();
     }
 
     private function testAvailableSlotsProgressiveAndPredictive(): void
@@ -469,12 +473,22 @@ final class DialerTest
 
             public function send(array $fields, float $waitSeconds = 8.0): array
             {
+                if (($fields['Action'] ?? '') === 'ExtensionState') {
+                    return ['Response' => 'Success', 'Status' => '0'];
+                }
                 return ['Response' => 'Success'];
             }
         };
         $ami->bufferEvents([
             ['Event' => 'Hangup', 'Uniqueid' => 'u1', 'Channel' => 'Local/x;2'],
-            ['Event' => 'QueueMember', 'Queue' => 'Q', 'Status' => '1', 'Paused' => '0'],
+            [
+                'Event' => 'QueueMember',
+                'Queue' => 'Q',
+                'Location' => 'Local/204@internal/n',
+                'StateInterface' => '204@internal-hints',
+                'Status' => '1',
+                'Paused' => '0',
+            ],
             ['Event' => 'UserEvent', 'UserEvent' => 'PredictiveAmd', 'LeadID' => '5', 'Status' => 'MACHINE'],
             ['Event' => 'QueueStatusComplete'],
         ]);
@@ -663,5 +677,111 @@ final class DialerTest
         ]);
         Assert::same(null, $again, 'second hangup does not move the retry');
         Assert::same('оператор не ответил', $this->db->getLead($id)['last_error'] ?? null, 'retry reason stays');
+    }
+
+    /**
+     * An ongoing conversation already removes its operator from the free list;
+     * subtracting the same lead again as "in flight" must not freeze a free slot.
+     */
+    private function testActiveCallDoesNotFreezeOperatorSlot(): void
+    {
+        $dbPath = sys_get_temp_dir() . '/pd_pace_' . bin2hex(random_bytes(3)) . '.db';
+        $db = new CampaignDb($dbPath);
+        $camp = $db->createCampaign([
+            'name' => 'Pace',
+            'queue' => 'QUEUE-PACE',
+            'status' => 'running',
+            'members' => ['201', '202', '203'],
+            'dial_ratio' => 1,
+            'max_concurrent' => 5,
+            'schedule' => ['days' => [1, 2, 3, 4, 5, 6, 7], 'start' => '00:00', 'end' => '23:59', 'timezone' => 'Europe/Moscow'],
+        ]);
+        $id = (int)$db->addPhoneReturnId('79008880001', null, $camp);
+        $db->claimById($id);
+        $db->mark($id, 'connected', null, 'Local/x;2');
+        $db->setReserved($id, '201');
+
+        $ami = new FakeAmiClient();
+        $ami->idleExtensions = ['201' => true, '202' => true, '203' => true];
+        $d = new Dialer([
+            'queue' => 'QUEUE-PACE',
+            'pred_members' => ['201', '202', '203'],
+            'dial_ratio' => 1.0,
+            'max_concurrent' => 5,
+            'skip_dialplan_install' => true,
+            'stuck_seconds' => 90,
+            'max_attempts' => 3,
+            'retry_delay_minutes' => 30,
+            'ring_timeout_ms' => 35000,
+            'force_free_agents' => 0,
+        ], $db, $ami);
+        Assert::same(2, $d->availableSlots($camp), 'two idle operators, one talking → two slots');
+        @unlink($dbPath);
+    }
+
+    /** Two campaigns on one queue must not dial twice for the same idle operator. */
+    private function testSharedQueueWithMembersDoesNotOverdial(): void
+    {
+        $dbPath = sys_get_temp_dir() . '/pd_share_m_' . bin2hex(random_bytes(3)) . '.db';
+        $db = new CampaignDb($dbPath);
+        $schedule = ['days' => [1, 2, 3, 4, 5, 6, 7], 'start' => '00:00', 'end' => '23:59', 'timezone' => 'Europe/Moscow'];
+        $a = $db->createCampaign([
+            'name' => 'A', 'queue' => 'QUEUE-SHARED', 'status' => 'running', 'schedule' => $schedule,
+            'members' => ['201'], 'dial_ratio' => 1, 'max_concurrent' => 2,
+        ]);
+        $b = $db->createCampaign([
+            'name' => 'B', 'queue' => 'QUEUE-SHARED', 'status' => 'running', 'schedule' => $schedule,
+            'members' => ['201'], 'dial_ratio' => 1, 'max_concurrent' => 2,
+        ]);
+        $db->addPhone('79008880010', null, $a);
+        $db->addPhone('79008880011', null, $b);
+
+        $ami = new FakeAmiClient();
+        $ami->idleExtensions = ['201' => true];
+        $d = new Dialer([
+            'queue' => 'QUEUE-SHARED',
+            'pred_members' => ['201'],
+            'dial_ratio' => 1.0,
+            'max_concurrent' => 2,
+            'skip_dialplan_install' => true,
+            'stuck_seconds' => 90,
+            'max_attempts' => 3,
+            'retry_delay_minutes' => 30,
+            'ring_timeout_ms' => 35000,
+            'force_free_agents' => 0,
+            'caller_id' => '79016206510',
+            'caller_name' => 'Test',
+            'outgoing_context' => 'outgoing',
+        ], $db, $ami);
+        $r = $d->tick();
+        Assert::same(1, (int)($r['started'] ?? 0), 'one idle operator → one call for the whole queue');
+        @unlink($dbPath);
+    }
+
+    /**
+     * QueueMember.Status reports Local/<ext> members as free while they are on a call,
+     * so the member state must come from the hint.
+     */
+    private function testFreeMembersUseHintsNotQueueStatus(): void
+    {
+        $ami = new FakeAmiClient();
+        $ami->queueMembers = ['204' => '1', '205' => '1'];
+        $ami->idleExtensions = ['205' => true];
+        Assert::same(1, $ami->countFreeQueueMembers('QUEUE-X'), 'busy Local member is not counted free');
+
+        $ami2 = new FakeAmiClient();
+        $ami2->queueMembers = ['204' => '1'];
+        $ami2->idleExtensions = ['204' => true];
+        $ami2->pausedExtensions = ['204' => true];
+        Assert::same(0, $ami2->countFreeQueueMembers('QUEUE-X'), 'paused member is not counted free');
+    }
+
+    private function testStatusSnapshot(): void
+    {
+        $d = $this->dialer(['force_free_agents' => 2]);
+        $snap = $d->statusSnapshot();
+        Assert::same(2, $snap['free_agents'] ?? null, 'snapshot carries free agents');
+        Assert::true((int)($snap['ts'] ?? 0) > 0, 'snapshot timestamp is set');
+        Assert::same('QUEUE-TEST', $snap['queue'] ?? null, 'snapshot queue');
     }
 }

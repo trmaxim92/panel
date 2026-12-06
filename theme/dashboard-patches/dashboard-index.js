@@ -1,17 +1,25 @@
-/* global moment, TokenManager, globalRootUrl */
+/* global moment, TokenManager, globalRootUrl, DashboardStats */
 
 /**
  * ATC Dashboard — KPIs, SVG charts, recent calls, queues.
  * Note: MikoPBX ships jQuery 2.2.4 — Deferred has no .catch(); use native Promises.
+ *
+ * Pure statistics live in dashboard-stats.js (unit-tested, DOM-free).
  */
+const dashStats = (typeof DashboardStats !== 'undefined') ? DashboardStats : null;
+
 const dashApp = {
     range: 'today',
-    cache: { today: null, yesterday: null, week: null, month: null },
+    cache: { today: null, yesterday: null, week: null, month: null, departments: [], truncated: false },
     activeAudio: null,
     activePlayBtn: null,
     seeking: false,
 
     initialize() {
+        if (!dashStats) {
+            console.error('[DASH] dashboard-stats.js is not loaded');
+            return;
+        }
         $('body').addClass('ss-dash-route');
         $('#page-header').hide();
         dashApp.ensureLineLegend();
@@ -23,6 +31,7 @@ const dashApp = {
             $btn.addClass('is-active');
             dashApp.range = $btn.data('range') || 'today';
             dashApp.renderDynamics();
+            dashApp.renderQueues();
         });
 
         $('#dash-recent-body').off('click.dashPlay').on('click.dashPlay', '.ss-dash-play', function onPlay(e) {
@@ -90,8 +99,19 @@ const dashApp = {
         });
     },
 
+    /**
+     * Fetch CDR groups for a period.
+     * The API caps `limit` at 1000 server-side, so we paginate honestly instead
+     * of asking for an impossible limit and silently losing records.
+     * Returns { records, departments, truncated }.
+     */
     fetchCdr(dateFrom, dateTo) {
-        return new Promise((resolve) => {
+        const pageSize = 1000;
+        const maxRecords = 5000;
+        const records = [];
+        let departments = [];
+
+        const loadPage = (offset) => new Promise((resolve) => {
             $.ajax({
                 url: '/pbxcore/api/v3/cdr',
                 type: 'GET',
@@ -99,25 +119,41 @@ const dashApp = {
                 data: {
                     dateFrom,
                     dateTo,
-                    limit: 2000,
-                    offset: 0,
+                    limit: pageSize,
+                    offset,
                     sort: 'start',
                     order: 'DESC',
                     grouped: true,
                 },
                 headers: dashApp.authHeaders(),
                 success(json) {
-                    if (json && json.result && json.data) {
-                        resolve(json.data.records || []);
+                    if (!(json && json.result && json.data)) {
+                        resolve();
+                        return;
+                    }
+                    const page = json.data.records || [];
+                    if (Array.isArray(json.data.departments) && json.data.departments.length) {
+                        departments = json.data.departments;
+                    }
+                    page.forEach((row) => records.push(row));
+                    const total = json.data.pagination ? Number(json.data.pagination.total) : NaN;
+                    if (page.length > 0 && dashStats.hasMorePages(records.length, pageSize, total, maxRecords)) {
+                        resolve(loadPage(records.length));
                     } else {
-                        resolve([]);
+                        resolve();
                     }
                 },
                 error() {
-                    resolve([]);
+                    resolve();
                 },
             });
         });
+
+        return loadPage(0).then(() => ({
+            records,
+            departments,
+            truncated: records.length >= maxRecords,
+        }));
     },
 
     async load() {
@@ -130,19 +166,22 @@ const dashApp = {
             const monthFrom = moment().subtract(29, 'day').format('YYYY-MM-DD');
             const end = moment().endOf('day').format('YYYY-MM-DD HH:mm:ss');
 
-            const [todayRecs, yRecs, weekRecs, monthRecs] = await Promise.all([
+            const [todayRes, yRes, weekRes, monthRes] = await Promise.all([
                 dashApp.fetchCdr(today, end),
                 dashApp.fetchCdr(yesterday, moment(yesterday).endOf('day').format('YYYY-MM-DD HH:mm:ss')),
                 dashApp.fetchCdr(weekFrom, end),
                 dashApp.fetchCdr(monthFrom, end),
             ]);
 
-            dashApp.cache.today = todayRecs;
-            dashApp.cache.yesterday = yRecs;
-            dashApp.cache.week = weekRecs;
-            dashApp.cache.month = monthRecs;
+            dashApp.cache.today = todayRes.records;
+            dashApp.cache.yesterday = yRes.records;
+            dashApp.cache.week = weekRes.records;
+            dashApp.cache.month = monthRes.records;
+            dashApp.cache.departments = todayRes.departments;
+            dashApp.cache.truncated = todayRes.truncated || weekRes.truncated || monthRes.truncated;
 
-            $('#dash-updated-at').text(`обновлено ${moment().format('HH:mm')}`);
+            const updatedAt = `обновлено ${moment().format('HH:mm')}`;
+            $('#dash-updated-at').text(dashApp.cache.truncated ? `${updatedAt} · данные частично` : updatedAt);
 
             dashApp.renderKpis();
             dashApp.renderDynamics();
@@ -155,6 +194,7 @@ const dashApp = {
             dashApp.cache.yesterday = [];
             dashApp.cache.week = [];
             dashApp.cache.month = [];
+            dashApp.cache.departments = [];
             dashApp.renderKpis();
             dashApp.renderDynamics();
             dashApp.renderDonut();
@@ -165,47 +205,15 @@ const dashApp = {
     },
 
     classify(group) {
-        const disp = String(group.disposition || '').toUpperCase().replace(/\s+/g, '');
-        const missed = disp && disp !== 'ANSWERED' && disp !== 'ANSWER';
-        const src = String(group.src_num || '');
-        const dst = String(group.dst_num || group.did || '');
-        const srcExt = /^\d{2,4}$/.test(src);
-        const incoming = !srcExt || (group.did && String(group.did).length > 0 && !srcExt);
-        return {
-            missed,
-            incoming: !!incoming,
-            outgoing: !incoming,
-            billsec: Number(group.totalBillsec || 0) || 0,
-            start: group.start,
-            src,
-            dst,
-            srcName: group.src_name || '',
-            dstName: group.dst_name || '',
-            disposition: disp,
-        };
+        return dashStats.classify(group);
     },
 
     summarize(recs) {
-        let total = 0; let inn = 0; let out = 0; let miss = 0;
-        (recs || []).forEach((g) => {
-            const c = dashApp.classify(g);
-            total += 1;
-            if (c.missed) miss += 1;
-            if (c.incoming) inn += 1;
-            else out += 1;
-        });
-        return { total, inn, out, miss };
+        return dashStats.summarize(recs);
     },
 
     pctChange(cur, prev) {
-        if (prev === 0) {
-            if (cur === 0) return { text: '0%', cls: 'is-flat' };
-            return { text: '↑ +100%', cls: 'is-up' };
-        }
-        const p = Math.round(((cur - prev) / prev) * 100);
-        if (p > 0) return { text: `↑ +${p}%`, cls: 'is-up' };
-        if (p < 0) return { text: `↓ ${p}%`, cls: 'is-down' };
-        return { text: '0%', cls: 'is-flat' };
+        return dashStats.pctChange(cur, prev);
     },
 
     renderKpis() {
@@ -224,6 +232,13 @@ const dashApp = {
             const tr = dashApp.pctChange(cur, prev);
             $card.find('[data-role="trend"]').attr('class', `ss-dash-kpi-trend ${tr.cls}`).text(tr.text);
         });
+    },
+
+    /** Звонки за выбранный период (Сегодня / 7 дней / 30 дней). */
+    recordsForRange() {
+        if (dashApp.range === '7d') return dashApp.cache.week || [];
+        if (dashApp.range === '30d') return dashApp.cache.month || [];
+        return dashApp.cache.today || [];
     },
 
     bucketsForRange() {
@@ -378,11 +393,7 @@ const dashApp = {
     },
 
     fmtDur(sec) {
-        const s = Number(sec) || 0;
-        if (s <= 0) return '—';
-        const m = Math.floor(s / 60);
-        const r = s % 60;
-        return `${m}:${String(r).padStart(2, '0')}`;
+        return dashStats.formatDuration(sec);
     },
 
     renderRecent() {
@@ -410,7 +421,7 @@ const dashApp = {
             return `<tr>
               <td class="ss-dash-play-cell">${playHtml}</td>
               <td>${dateStr}</td>
-              <td><span class="ss-dash-client"><span class="ss-dash-ava" style="background:${dashApp.colorFor(name)}">${ini || '—'}</span>${dashApp.esc(name || '—')}</span></td>
+              <td><span class="ss-dash-client"><span class="ss-dash-ava" style="background:${dashApp.colorFor(name)}">${dashApp.esc(ini || '—')}</span>${dashApp.esc(name || '—')}</span></td>
               <td>${dashApp.esc(num || '—')}</td>
               <td><span class="ss-dash-type ${c.incoming ? 'is-in' : 'is-out'}"><i class="${c.incoming ? 'sign in' : 'sign out'} icon"></i>${c.incoming ? 'Вход.' : 'Исх.'}</span></td>
               <td><span class="ss-dash-st ${ok ? 'is-ok' : 'is-miss'}">${ok ? 'Успешный' : 'Пропущен'}</span></td>
@@ -606,38 +617,27 @@ const dashApp = {
         dashApp.activePlayBtn = null;
     },
 
+    /**
+     * «Статистика очередей» по реальным отделам за выбранный период.
+     * Список отделов приходит из справочника API (departments), поэтому новые
+     * группы появляются автоматически, даже если звонков ещё нет.
+     * Агрегация — чистая функция в dashboard-stats.js (покрыта тестами).
+     */
     renderQueues() {
-        const queues = [
-            { id: '2001', name: 'Отдел продаж' },
-            { id: '2002', name: 'Техподдержка' },
-            { id: 'other', name: 'Прочие' },
-        ];
-        const counts = { '2001': 0, '2002': 0, other: 0 };
-        (dashApp.cache.today || []).forEach((g) => {
-            const dst = String(g.dst_num || '');
-            if (dst === '2001') counts['2001'] += 1;
-            else if (dst === '2002') counts['2002'] += 1;
-            else counts.other += 1;
-        });
-        const max = Math.max(1, ...Object.values(counts));
-        const total = Math.max(1, Object.values(counts).reduce((a, b) => a + b, 0));
-        $('#dash-queues').html(queues.map((q) => {
-            const v = counts[q.id] || 0;
-            const pct = Math.round((v / total) * 100);
-            const w = Math.round((v / max) * 100);
-            return `<div class="ss-dash-queue-row">
-              <div class="ss-dash-queue-top"><b>${q.name}</b><span>${v} · ${pct}%</span></div>
-              <div class="ss-dash-queue-bar"><i style="width:${w}%"></i></div>
-            </div>`;
-        }).join(''));
+        const rows = dashStats.aggregateDepartments(dashApp.recordsForRange(), dashApp.cache.departments);
+        if (!rows.length) {
+            $('#dash-queues').html('<div class="ss-dash-queue-row"><div class="ss-dash-queue-top"><b>Нет отделов</b><span>0 · 0%</span></div><div class="ss-dash-queue-bar"><i style="width:0%"></i></div></div>');
+            return;
+        }
+        $('#dash-queues').html(rows.map((r) => `<div class="ss-dash-queue-row">
+              <div class="ss-dash-queue-top"><b>${dashApp.esc(r.name)}</b><span>${r.total} · ${r.pct}%</span></div>
+              <div class="ss-dash-queue-bar"><i style="width:${r.ratio}%"></i></div>
+              <div class="ss-dash-queue-meta">вх ${r.inn} · исх ${r.out} · пропущено ${r.miss} · ср. ${dashStats.formatDuration(r.avgBillsec)}</div>
+            </div>`).join(''));
     },
 
     esc(s) {
-        return String(s || '')
-            .replace(/&/g, '&amp;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;');
+        return dashStats.escapeHtml(s);
     },
 };
 

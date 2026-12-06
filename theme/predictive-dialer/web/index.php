@@ -23,7 +23,14 @@ $dbPath = $dataDir . '/campaign.db';
 $pidFile = $dataDir . '/worker.pid';
 $logFile = $dataDir . '/worker.log';
 
-$cfg = json_decode((string)file_get_contents($confPath), true, 512, JSON_THROW_ON_ERROR);
+try {
+    $cfg = json_decode((string)file_get_contents($confPath), true, 512, JSON_THROW_ON_ERROR);
+} catch (\Throwable $e) {
+    http_response_code(500);
+    header('Content-Type: text/plain; charset=utf-8');
+    echo 'Invalid or missing conf.json: ' . $e->getMessage();
+    exit(1);
+}
 $db = new CampaignDb($dbPath);
 
 $uri = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/';
@@ -58,15 +65,17 @@ function free_agents(array $cfg, CampaignDb $db): array
 {
     $amiErr = null;
     $free = null;
+    $ami = null;
     try {
-        $ami = new AmiClient($cfg['ami']);
+        $ami = new AmiClient($cfg['ami'] ?? []);
         $ami->connect();
         $free = (new Dialer($cfg, $db, $ami))->freeAgents();
-        $ami->disconnect();
     } catch (\Throwable $e) {
         $amiErr = $e->getMessage();
-    } catch (\Exception $e) {
-        $amiErr = $e->getMessage();
+    } finally {
+        if ($ami !== null) {
+            $ami->disconnect();
+        }
     }
     return [$free, $amiErr];
 }
@@ -272,6 +281,10 @@ async function api(action, body) {
   const r = await fetch(url, opts);
   return r.json();
 }
+function esc(v) {
+  return String(v == null ? '' : v)
+    .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
 function paint(s) {
   document.getElementById('free').textContent = s.free_agents == null ? '—' : s.free_agents;
   document.getElementById('wp').textContent = s.worker_pid || 'off';
@@ -280,8 +293,8 @@ function paint(s) {
   }
   const tb = document.getElementById('tbody');
   tb.innerHTML = (s.recent || []).map(r => `<tr>
-    <td>${r.id}</td><td>${r.phone}</td><td>${r.status}</td>
-    <td>${r.updated_at||''}</td><td class="muted">${r.last_error||''}</td></tr>`).join('');
+    <td>${esc(r.id)}</td><td>${esc(r.phone)}</td><td>${esc(r.status)}</td>
+    <td>${esc(r.updated_at)}</td><td class="muted">${esc(r.last_error)}</td></tr>`).join('');
 }
 document.getElementById('btnRefresh').onclick = async () => { paint(await api('status')); };
 document.getElementById('btnAdd').onclick = async () => {

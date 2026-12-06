@@ -82,6 +82,25 @@ final class Dialer
         return $free;
     }
 
+    /**
+     * Snapshot the admin panel reads instead of querying AMI itself.
+     * @return array{ts:int,pid:int,queue:string,free_agents:?int}
+     */
+    public function statusSnapshot(): array
+    {
+        try {
+            $free = $this->freeAgents();
+        } catch (\Throwable $e) {
+            $free = null;
+        }
+        return [
+            'ts' => time(),
+            'pid' => getmypid(),
+            'queue' => (string)($this->cfg['queue'] ?? ''),
+            'free_agents' => $free,
+        ];
+    }
+
     /** How many new originates we may start this tick. */
     public function availableSlots(?int $campaignId = null): int
     {
@@ -93,11 +112,14 @@ final class Dialer
         $members = OutboundRoute::extensions($this->cfg['pred_members'] ?? []);
         // Operators are reserved only after a human answers, so ratio can dial extra customers.
         if ($members !== [] && empty($this->cfg['force_free_agents'])) {
+            // dialableOperators() already excludes operators pinned to a live call,
+            // so only leads still waiting for an operator may consume free slots.
+            // Subtracting every in-flight lead here counted busy operators twice.
             return OutboundRoute::predictiveSlots(
                 count($this->dialableOperators()),
                 (float)($this->cfg['dial_ratio'] ?? 1.0),
                 $maxAbs,
-                $inFlight
+                $this->unassignedForOperator($campaignId, $queue)
             );
         }
         if ($campaignId !== null) {
@@ -117,6 +139,19 @@ final class Dialer
         $target = (int)ceil($free * $ratio);
         $target = min($target, $maxAbs);
         return max(0, $target - $inFlight);
+    }
+
+    /**
+     * Leads that still compete for an operator: ringing or queued, not pinned yet.
+     * Counted across every campaign ringing the same queue — otherwise two campaigns
+     * dial twice for the same free operator.
+     */
+    private function unassignedForOperator(?int $campaignId, string $queue): int
+    {
+        if ($queue !== '') {
+            return $this->db->countUnassignedInFlightOnQueue($queue);
+        }
+        return $this->db->countUnassignedInFlight($campaignId === null ? 0 : $campaignId);
     }
 
     public function tick(): array
@@ -194,6 +229,7 @@ final class Dialer
         $cfg['max_attempts'] = (int)($camp['max_attempts'] ?? 3);
         $cfg['retry_delay_minutes'] = (int)($camp['retry_delay_minutes'] ?? 30);
         $cfg['ring_timeout_ms'] = (int)($camp['ring_timeout_ms'] ?? 35000);
+        $cfg['wrapup_seconds'] = max(0, (int)($camp['wrapup_seconds'] ?? ($base['wrapup_seconds'] ?? 3)));
         if (!empty($camp['caller_id'])) {
             $cfg['caller_id'] = (string)$camp['caller_id'];
         }
@@ -215,6 +251,16 @@ final class Dialer
     private function tickOneCampaign(?int $campaignId): array
     {
         $this->dialableCache = null;
+        // Without app_amd every call would be classified MACHINE and burned as "amd".
+        $mode = (string)($this->cfg['campaign_mode'] ?? 'manager');
+        if (
+            $mode !== 'informant'
+            && !empty($this->cfg['amd_enabled'])
+            && empty($this->cfg['skip_dialplan_install'])
+            && !AmdDialplan::amdAvailable()
+        ) {
+            return ['ok' => true, 'msg' => 'AMD недоступен: app_amd.so не загружен', 'started' => 0];
+        }
         $slots = $this->availableSlots($campaignId);
         if ($slots <= 0) {
             $free = $this->freeAgents();
@@ -519,7 +565,7 @@ final class Dialer
                 return "лид $id без оператора → $final";
             }
             if ($cur && !empty($cur['agent_ext'])) {
-                $this->noteWrap((string)$cur['agent_ext']);
+                $this->noteWrap((string)$cur['agent_ext'], (int)$id);
             }
             $done = $this->db->completeLead($id);
             return $done ? "лид $done завершён" : null;
@@ -679,10 +725,15 @@ final class Dialer
         return '';
     }
 
-    private function noteWrap(string $ext): void
+    private function noteWrap(string $ext, int $leadId = 0): void
     {
         $ext = preg_replace('/\D+/', '', $ext) ?? '';
         $sec = max(0, (int)($this->cfg['wrapup_seconds'] ?? 0));
+        if ($leadId > 0) {
+            // Post-call processing is a per-campaign setting; the worker's base
+            // config only holds the legacy default.
+            $sec = max(0, (int)($this->cfgForLead($leadId)['wrapup_seconds'] ?? $sec));
+        }
         if ($ext === '' || $sec <= 0) {
             return;
         }

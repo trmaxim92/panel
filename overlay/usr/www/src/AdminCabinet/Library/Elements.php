@@ -20,6 +20,7 @@
 
 namespace MikoPBX\AdminCabinet\Library;
 
+use MikoPBX\AdminCabinet\Controllers\ActiveCallsController;
 use MikoPBX\AdminCabinet\Controllers\AsteriskManagersController;
 use MikoPBX\AdminCabinet\Controllers\AsteriskRestUsersController;
 use MikoPBX\AdminCabinet\Controllers\CallDetailRecordsController;
@@ -79,6 +80,13 @@ class Elements extends Injectable
                     DashboardController::class => [
                         'caption' => 'mm_Dashboard',
                         'iconclass' => 'chart bar outline',
+                        'action' => 'index',
+                        'param' => '',
+                        'style' => '',
+                    ],
+                    ActiveCallsController::class => [
+                        'caption' => 'mm_ActiveCalls',
+                        'iconclass' => 'eye',
                         'action' => 'index',
                         'param' => '',
                         'style' => '',

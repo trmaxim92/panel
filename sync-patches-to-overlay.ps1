@@ -24,7 +24,6 @@ New-Item -ItemType Directory -Force -Path $jsSrc,$jsPbx | Out-Null
 $js = Join-Path $P 'call-detail-records-index.src.js'
 Copy-Item -Force $js (Join-Path $jsSrc 'call-detail-records-index.js')
 Copy-Item -Force $js (Join-Path $jsPbx 'call-detail-records-index.js')
-Copy-Item -Force $js (Join-Path $jsPbx 'call-detail-records-index.ss.js')
 Copy-Item -Force $js (Join-Path $jsPbx 'call-detail-records-index.ss2.js')
 Copy-Item -Force $js (Join-Path $P 'call-detail-records-index.pbx.js')
 

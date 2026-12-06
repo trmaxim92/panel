@@ -5,7 +5,11 @@ namespace PredictiveDialerDev;
 
 final class CampaignDb
 {
+    /** Bump when sql/schema.sql or inline migrations change. */
+    private const SCHEMA_VERSION = 20261206;
+
     private \PDO $pdo;
+    private bool $inTx = false;
 
     public function __construct(string $dbPath)
     {
@@ -26,7 +30,7 @@ final class CampaignDb
         try {
             $this->pdo->exec('PRAGMA journal_mode=WAL');
             $this->pdo->exec('PRAGMA busy_timeout=5000');
-            $this->migrateSchema();
+            $this->migrateSchemaIfNeeded();
         } catch (\PDOException $e) {
             if (!$this->isReadonlyError($e)) {
                 throw $e;
@@ -46,6 +50,55 @@ final class CampaignDb
         return str_contains($msg, 'readonly')
             || str_contains($msg, 'read-only')
             || str_contains($msg, 'attempt to write');
+    }
+
+    /**
+     * Apply schema migrations only once per database, tracked in PRAGMA user_version.
+     * migrateSchema() used to run on every CampaignDb instantiation (several full
+     * schema scans per page request).
+     */
+    private function migrateSchemaIfNeeded(): void
+    {
+        $version = (int)$this->pdo->query('PRAGMA user_version')->fetchColumn();
+        if ($version >= self::SCHEMA_VERSION) {
+            return;
+        }
+        $this->migrateSchema();
+        $this->pdo->exec('PRAGMA user_version=' . self::SCHEMA_VERSION);
+    }
+
+    /**
+     * Run $fn inside an IMMEDIATE SQLite transaction.
+     *
+     * PDO::inTransaction() does not see transactions started with exec('BEGIN ...'),
+     * so the previous code left transactions open after an exception. State is
+     * tracked explicitly and the transaction is always rolled back on failure.
+     *
+     * @template T
+     * @param callable():T $fn
+     * @return T
+     */
+    private function transaction(callable $fn): mixed
+    {
+        if ($this->inTx) {
+            return $fn();
+        }
+        $this->pdo->exec('BEGIN IMMEDIATE');
+        $this->inTx = true;
+        try {
+            $result = $fn();
+            $this->pdo->exec('COMMIT');
+            return $result;
+        } catch (\Throwable $e) {
+            try {
+                $this->pdo->exec('ROLLBACK');
+            } catch (\Throwable $ignored) {
+                // SQLite may have rolled the transaction back already.
+            }
+            throw $e;
+        } finally {
+            $this->inTx = false;
+        }
     }
 
     private function migrateSchema(): void
@@ -97,6 +150,11 @@ final class CampaignDb
               updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )"
         );
+        $campCols = $this->pdo->query('PRAGMA table_info(campaigns)')->fetchAll();
+        $campNames = array_column($campCols, 'name');
+        if (!in_array('wrapup_seconds', $campNames, true)) {
+            $this->pdo->exec('ALTER TABLE campaigns ADD COLUMN wrapup_seconds INTEGER NOT NULL DEFAULT 3');
+        }
         // Normalize NULL campaign_id → 0 so UNIQUE works (SQLite treats NULLs as distinct).
         $this->pdo->exec("UPDATE leads SET campaign_id=0 WHERE campaign_id IS NULL");
         $this->pdo->exec('DROP INDEX IF EXISTS idx_leads_phone_new');
@@ -345,8 +403,7 @@ final class CampaignDb
     /** Pick next new or retry-ready lead (not on DNC) and move to dialing. */
     public function nextDialable(?int $campaignId = null): ?array
     {
-        $this->pdo->exec('BEGIN IMMEDIATE');
-        try {
+        return $this->transaction(function () use ($campaignId): ?array {
             $this->pdo->exec(
                 "UPDATE leads SET status='dnc', last_error='стоп-лист', updated_at=datetime('now')
                  WHERE status IN ('new','retry') AND phone IN (SELECT phone FROM dnc)"
@@ -369,7 +426,6 @@ final class CampaignDb
                 )->fetch();
             }
             if (!$row) {
-                $this->pdo->commit();
                 return null;
             }
             $st = $this->pdo->prepare(
@@ -378,19 +434,12 @@ final class CampaignDb
             );
             $st->execute([':id' => $row['id']]);
             if ($st->rowCount() === 0) {
-                $this->pdo->commit();
                 return null;
             }
-            $this->pdo->commit();
             $row['status'] = 'dialing';
             $row['attempts'] = (int)$row['attempts'] + 1;
             return $row;
-        } catch (\Throwable $e) {
-            if ($this->pdo->inTransaction()) {
-                $this->pdo->rollBack();
-            }
-            throw $e;
-        }
+        });
     }
 
     /** @deprecated use nextDialable */
@@ -546,8 +595,7 @@ final class CampaignDb
 
     public function claimById(int $id): ?array
     {
-        $this->pdo->exec('BEGIN IMMEDIATE');
-        try {
+        return $this->transaction(function () use ($id): ?array {
             $st = $this->pdo->prepare(
                 "SELECT * FROM leads WHERE id=:id AND status IN ('new','retry')
                  AND (status != 'retry' OR retry_after IS NULL OR retry_after <= datetime('now'))"
@@ -555,7 +603,6 @@ final class CampaignDb
             $st->execute([':id' => $id]);
             $row = $st->fetch();
             if (!$row) {
-                $this->pdo->commit();
                 return null;
             }
             $up = $this->pdo->prepare(
@@ -565,19 +612,12 @@ final class CampaignDb
             );
             $up->execute([':id' => $id]);
             if ($up->rowCount() === 0) {
-                $this->pdo->commit();
                 return null;
             }
-            $this->pdo->commit();
             $row['status'] = 'dialing';
             $row['attempts'] = (int)$row['attempts'] + 1;
             return $row;
-        } catch (\Throwable $e) {
-            if ($this->pdo->inTransaction()) {
-                $this->pdo->rollBack();
-            }
-            throw $e;
-        }
+        });
     }
 
     public function mark(int $id, string $status, ?string $error = null, ?string $channel = null, ?string $agent = null): void
@@ -659,6 +699,38 @@ final class CampaignDb
         return (int)$st->fetchColumn();
     }
 
+    /**
+     * In-flight leads that still need an operator (reserved_ext is set on assignment).
+     * A lead pinned to an extension already removes that operator from the free list,
+     * so counting it here as well would subtract the same operator twice.
+     */
+    public function countUnassignedInFlight(?int $campaignId = null): int
+    {
+        $sql = "SELECT COUNT(*) FROM leads
+                WHERE status IN ('dialing','connected')
+                  AND (reserved_ext IS NULL OR reserved_ext = '')";
+        if ($campaignId === null) {
+            return (int)$this->pdo->query($sql)->fetchColumn();
+        }
+        $st = $this->pdo->prepare($sql . ' AND campaign_id=:c');
+        $st->execute([':c' => $campaignId]);
+        return (int)$st->fetchColumn();
+    }
+
+    /** Unassigned in-flight leads of every campaign that rings this queue. */
+    public function countUnassignedInFlightOnQueue(string $queue): int
+    {
+        $st = $this->pdo->prepare(
+            "SELECT COUNT(*) FROM leads l
+             INNER JOIN campaigns c ON c.id = l.campaign_id
+             WHERE l.status IN ('dialing','connected')
+               AND (l.reserved_ext IS NULL OR l.reserved_ext = '')
+               AND c.queue = :q"
+        );
+        $st->execute([':q' => $queue]);
+        return (int)$st->fetchColumn();
+    }
+
     public function countByStatusForCampaign(int $campaignId): array
     {
         $st = $this->pdo->prepare(
@@ -678,26 +750,21 @@ final class CampaignDb
         int $retryDelayMinutes = 30
     ): int {
         $st = $this->pdo->prepare(
-            "SELECT id FROM leads
-             WHERE status='dialing' AND updated_at < datetime('now', :mod)"
+            "SELECT l.id, l.campaign_id,
+                    c.max_attempts AS c_max_attempts,
+                    c.retry_delay_minutes AS c_retry_delay
+             FROM leads l
+             LEFT JOIN campaigns c ON c.id = l.campaign_id
+             WHERE l.status='dialing' AND l.updated_at < datetime('now', :mod)"
         );
         $st->execute([':mod' => sprintf('-%d seconds', $olderSeconds)]);
-        $ids = $st->fetchAll(\PDO::FETCH_COLUMN);
+        $rows = $st->fetchAll();
         $n = 0;
-        foreach ($ids as $id) {
-            $lead = $this->getLead((int)$id);
-            $max = $maxAttempts;
-            $delay = $retryDelayMinutes;
-            $campId = (int)($lead['campaign_id'] ?? 0);
-            if ($campId > 0) {
-                $camp = $this->getCampaign($campId);
-                if ($camp) {
-                    $max = (int)$camp['max_attempts'];
-                    $delay = (int)$camp['retry_delay_minutes'];
-                }
-            }
+        foreach ($rows as $row) {
+            $max = $row['c_max_attempts'] !== null ? (int)$row['c_max_attempts'] : $maxAttempts;
+            $delay = $row['c_retry_delay'] !== null ? (int)$row['c_retry_delay'] : $retryDelayMinutes;
             $this->finishDialAttempt(
-                (int)$id,
+                (int)$row['id'],
                 'noanswer',
                 'завис в наборе',
                 null,
@@ -800,11 +867,11 @@ final class CampaignDb
         $st = $this->pdo->prepare(
             "INSERT INTO campaigns(
                 name, mode, queue, members_json, dial_ratio, max_concurrent, max_attempts,
-                retry_delay_minutes, ring_timeout_ms, caller_id, caller_name, amd_enabled,
+                retry_delay_minutes, ring_timeout_ms, wrapup_seconds, caller_id, caller_name, amd_enabled,
                 schedule_json, status, updated_at
              ) VALUES (
                 :name, :mode, :queue, :members, :ratio, :maxc, :maxa,
-                :retry, :ring, :cid, :cname, :amd, :sched, :status, datetime('now')
+                :retry, :ring, :wrapup, :cid, :cname, :amd, :sched, :status, datetime('now')
              )"
         );
         $st->execute([
@@ -817,6 +884,7 @@ final class CampaignDb
             ':maxa' => max(1, min(10, (int)($data['max_attempts'] ?? 3))),
             ':retry' => max(1, min(1440, (int)($data['retry_delay_minutes'] ?? 30))),
             ':ring' => max(5000, min(120000, (int)($data['ring_timeout_ms'] ?? 35000))),
+            ':wrapup' => max(0, min(600, (int)($data['wrapup_seconds'] ?? 3))),
             ':cid' => (string)($data['caller_id'] ?? ''),
             ':cname' => (string)($data['caller_name'] ?? ''),
             ':amd' => !empty($data['amd_enabled']) ? 1 : 0,
@@ -840,6 +908,7 @@ final class CampaignDb
                 name=:name, mode=:mode, queue=:queue, members_json=:members,
                 dial_ratio=:ratio, max_concurrent=:maxc, max_attempts=:maxa,
                 retry_delay_minutes=:retry, ring_timeout_ms=:ring,
+                wrapup_seconds=:wrapup,
                 caller_id=:cid, caller_name=:cname, amd_enabled=:amd,
                 schedule_json=:sched, status=COALESCE(:status, status),
                 updated_at=datetime('now')
@@ -856,6 +925,7 @@ final class CampaignDb
             ':maxa' => max(1, min(10, (int)($data['max_attempts'] ?? $cur['max_attempts']))),
             ':retry' => max(1, min(1440, (int)($data['retry_delay_minutes'] ?? $cur['retry_delay_minutes']))),
             ':ring' => max(5000, min(120000, (int)($data['ring_timeout_ms'] ?? $cur['ring_timeout_ms']))),
+            ':wrapup' => max(0, min(600, (int)($data['wrapup_seconds'] ?? $cur['wrapup_seconds']))),
             ':cid' => (string)($data['caller_id'] ?? $cur['caller_id']),
             ':cname' => (string)($data['caller_name'] ?? $cur['caller_name']),
             ':amd' => array_key_exists('amd_enabled', $data)
@@ -880,12 +950,21 @@ final class CampaignDb
         return $st->rowCount() > 0;
     }
 
+    /**
+     * Delete a campaign with its leads. Refused while calls are still up:
+     * the worker would keep dialing channels nobody tracks any more.
+     */
     public function deleteCampaign(int $id): bool
     {
-        $this->pdo->prepare('DELETE FROM leads WHERE campaign_id=:id')->execute([':id' => $id]);
-        $st = $this->pdo->prepare('DELETE FROM campaigns WHERE id=:id');
-        $st->execute([':id' => $id]);
-        return $st->rowCount() > 0;
+        return $this->transaction(function () use ($id): bool {
+            if ($this->countInFlight($id) > 0) {
+                return false;
+            }
+            $this->pdo->prepare('DELETE FROM leads WHERE campaign_id=:id')->execute([':id' => $id]);
+            $st = $this->pdo->prepare('DELETE FROM campaigns WHERE id=:id');
+            $st->execute([':id' => $id]);
+            return $st->rowCount() > 0;
+        });
     }
 
     /** @return array<string,mixed>|null */
@@ -905,16 +984,34 @@ final class CampaignDb
         $rows = $this->pdo->query(
             "SELECT * FROM campaigns WHERE status != 'archived' ORDER BY id DESC"
         )->fetchAll();
+        $statsByCampaign = $this->countByStatusGrouped();
         $out = [];
         foreach ($rows as $r) {
             $cid = (int)$r['id'];
-            $stats = $this->countByStatusForCampaign($cid);
+            $stats = $statsByCampaign[$cid] ?? [];
             $r['leads_total'] = array_sum($stats);
             $r['leads'] = $stats;
             $r['members'] = json_decode((string)$r['members_json'], true) ?: [];
             $r['schedule'] = json_decode((string)$r['schedule_json'], true) ?: self::defaultSchedule();
             $r['in_schedule'] = self::isInSchedule($r['schedule']);
             $out[] = $r;
+        }
+        return $out;
+    }
+
+    /**
+     * Lead counts per campaign, fetched with a single query (avoids N+1 in listCampaigns).
+     *
+     * @return array<int, array<string, int>>
+     */
+    private function countByStatusGrouped(): array
+    {
+        $out = [];
+        $rows = $this->pdo->query(
+            "SELECT campaign_id, status, COUNT(*) AS c FROM leads GROUP BY campaign_id, status"
+        )->fetchAll();
+        foreach ($rows as $r) {
+            $out[(int)$r['campaign_id']][(string)$r['status']] = (int)$r['c'];
         }
         return $out;
     }
