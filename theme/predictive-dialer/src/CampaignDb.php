@@ -6,7 +6,7 @@ namespace PredictiveDialerDev;
 final class CampaignDb
 {
     /** Bump when sql/schema.sql or inline migrations change. */
-    private const SCHEMA_VERSION = 20261206;
+    private const SCHEMA_VERSION = 20261207;
 
     private \PDO $pdo;
     private bool $inTx = false;
@@ -169,6 +169,7 @@ final class CampaignDb
         $this->pdo->exec('CREATE INDEX IF NOT EXISTS idx_leads_action_id ON leads(action_id)');
         $this->pdo->exec('CREATE INDEX IF NOT EXISTS idx_leads_channel ON leads(channel)');
         $this->pdo->exec('CREATE INDEX IF NOT EXISTS idx_leads_status ON leads(status)');
+        $this->pdo->exec('CREATE INDEX IF NOT EXISTS idx_leads_phone ON leads(phone)');
         $this->pdo->exec('CREATE INDEX IF NOT EXISTS idx_campaigns_status ON campaigns(status)');
         $this->pdo->exec('CREATE INDEX IF NOT EXISTS idx_dnc_phone ON dnc(phone)');
         $this->pdo->exec(
@@ -412,9 +413,16 @@ final class CampaignDb
             $campSql = $campaignId === null
                 ? 'campaign_id = 0'
                 : 'campaign_id = ' . (int)$campaignId;
+            // A phone that already had a conversation (in any campaign) is never dialed again.
+            $skipContacted = "NOT EXISTS (
+                SELECT 1 FROM leads l2
+                WHERE l2.phone = leads.phone
+                  AND (l2.status='completed' OR (l2.agent_ext IS NOT NULL AND l2.agent_ext != ''))
+            )";
             $row = $this->pdo->query(
                 "SELECT * FROM leads WHERE status='new' AND $campSql
                  AND phone NOT IN (SELECT phone FROM dnc)
+                 AND $skipContacted
                  ORDER BY id ASC LIMIT 1"
             )->fetch();
             if (!$row) {
@@ -422,6 +430,7 @@ final class CampaignDb
                     "SELECT * FROM leads WHERE status='retry' AND retry_after <= datetime('now')
                      AND $campSql
                      AND phone NOT IN (SELECT phone FROM dnc)
+                     AND $skipContacted
                      ORDER BY retry_after ASC, id ASC LIMIT 1"
                 )->fetch();
             }
@@ -467,7 +476,7 @@ final class CampaignDb
         if ($phone === null) {
             return null;
         }
-        if ($this->isDnc($phone)) {
+        if ($this->isDnc($phone) || $this->hasCompletedDialogue($phone)) {
             return null;
         }
         $name = $name !== null ? trim($name) : null;
@@ -498,6 +507,22 @@ final class CampaignDb
     {
         $phone = self::normalizePhone($phone) ?? $phone;
         $st = $this->pdo->prepare('SELECT 1 FROM dnc WHERE phone=:p LIMIT 1');
+        $st->execute([':p' => $phone]);
+        return (bool)$st->fetchColumn();
+    }
+
+    /**
+     * Has this phone already had a real conversation in any campaign?
+     * Completed leads and leads with an operator assigned are never dialed again.
+     */
+    public function hasCompletedDialogue(string $phone): bool
+    {
+        $phone = self::normalizePhone($phone) ?? $phone;
+        $st = $this->pdo->prepare(
+            "SELECT 1 FROM leads
+             WHERE phone=:p AND (status='completed' OR (agent_ext IS NOT NULL AND agent_ext != ''))
+             LIMIT 1"
+        );
         $st->execute([':p' => $phone]);
         return (bool)$st->fetchColumn();
     }
@@ -598,7 +623,12 @@ final class CampaignDb
         return $this->transaction(function () use ($id): ?array {
             $st = $this->pdo->prepare(
                 "SELECT * FROM leads WHERE id=:id AND status IN ('new','retry')
-                 AND (status != 'retry' OR retry_after IS NULL OR retry_after <= datetime('now'))"
+                 AND (status != 'retry' OR retry_after IS NULL OR retry_after <= datetime('now'))
+                 AND NOT EXISTS (
+                     SELECT 1 FROM leads l2
+                     WHERE l2.phone = leads.phone
+                       AND (l2.status='completed' OR (l2.agent_ext IS NOT NULL AND l2.agent_ext != ''))
+                 )"
             );
             $st->execute([':id' => $id]);
             $row = $st->fetch();
@@ -943,7 +973,7 @@ final class CampaignDb
                 $invalid++;
                 continue;
             }
-            if ($this->isDnc($norm)) {
+            if ($this->isDnc($norm) || $this->hasCompletedDialogue($norm)) {
                 $skipped++;
                 continue;
             }

@@ -40,6 +40,7 @@ final class CampaignDbTest
         $this->testResetStuckHonoursCampaignLimits();
         $this->testCountUnassignedInFlight();
         $this->testDeleteCampaignRefusedWhileInFlight();
+        $this->testContactedPhoneIsNotDialedAgain();
     }
 
     private function testNormalizePhone(): void
@@ -338,6 +339,29 @@ final class CampaignDbTest
         $db->completeLead($id);
         Assert::same(true, $db->deleteCampaign($camp), 'idle campaign is deleted');
         Assert::same(null, $db->getLead($id), 'leads are removed with the campaign');
+        @unlink($dbPath);
+    }
+
+    private function testContactedPhoneIsNotDialedAgain(): void
+    {
+        $dbPath = sys_get_temp_dir() . '/pd_contacted_' . bin2hex(random_bytes(3)) . '.db';
+        $db = new CampaignDb($dbPath);
+        $a = $db->createCampaign(['name' => 'A']);
+        $b = $db->createCampaign(['name' => 'B']);
+        $phone = '79007770002';
+
+        $id = (int)$db->addPhoneReturnId($phone, null, $a);
+        $db->claimById($id);
+        $db->mark($id, 'connected');
+        $db->setAgent($id, '207');
+        $db->completeLead($id);
+
+        Assert::true($db->hasCompletedDialogue($phone), 'dialogue is remembered');
+        Assert::same(null, $db->addPhoneReturnId($phone, null, $b), 'contacted phone is not added again');
+
+        $pdo = new PDO('sqlite:' . $dbPath);
+        $pdo->exec("INSERT INTO leads(campaign_id, phone, status) VALUES($b, '$phone', 'new')");
+        Assert::same(null, $db->nextDialable($b), 'contacted phone is not dialed again');
         @unlink($dbPath);
     }
 }

@@ -130,7 +130,7 @@
             <section class="ss-pd-step" data-step="2" hidden>
                 <label class="ss-pd-label">База номеров (CSV или XLSX)</label>
                 <input type="file" id="wiz-file" accept=".csv,.txt,.xlsx,.xls,text/csv">
-                <p class="ss-pd-hint">Столбцы: phone или phone,name. После выбора файла — предпросмотр.</p>
+                <p class="ss-pd-hint">Столбцы: phone или phone,name. После выбора файла — предпросмотр. Номера, с которыми уже состоялся разговор, повторно не добавляются.</p>
                 <div class="ss-pd-preview-meta" id="wiz-preview-meta"></div>
                 <div class="ss-pd-table-wrap">
                     <table class="ui celled compact table" id="wiz-preview">
