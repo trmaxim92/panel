@@ -150,6 +150,186 @@ class PredictiveDialerController extends BaseController
         return array_values(array_unique($out));
     }
 
+    public function campaignInfoAction(): void
+    {
+        $this->view->success = false;
+        $this->ensureModuleFiles();
+        $id = (int)$this->request->get('id');
+        $camp = $id > 0 ? $this->db()->getCampaign($id) : null;
+        if (!$camp) {
+            $this->view->message = 'Кампания не найдена';
+            return;
+        }
+        $camp['members'] = json_decode((string)($camp['members_json'] ?? ''), true) ?: [];
+        $camp['schedule'] = json_decode((string)($camp['schedule_json'] ?? ''), true)
+            ?: \PredictiveDialerDev\CampaignDb::defaultSchedule();
+        $camp['leads'] = $this->db()->countByStatusForCampaign($id);
+        $camp['leads_total'] = array_sum($camp['leads']);
+        $this->view->success = true;
+        $this->view->message = '';
+        $this->view->data = ['campaign' => $camp];
+    }
+
+    public function updateCampaignAction(): void
+    {
+        $this->view->success = false;
+        if (!$this->request->isPost()) {
+            $this->view->message = 'Метод не поддерживается';
+            return;
+        }
+        $this->ensureModuleFiles();
+        $id = (int)$this->request->getPost('id');
+        $db = $this->db();
+        $cur = $id > 0 ? $db->getCampaign($id) : null;
+        if (!$cur) {
+            $this->view->message = 'Кампания не найдена';
+            return;
+        }
+        $name = trim((string)$this->request->getPost('name'));
+        if ($name === '') {
+            $this->view->message = 'Укажите название кампании';
+            return;
+        }
+        $mode = (string)$this->request->getPost('mode');
+        $queue = trim((string)$this->request->getPost('queue'));
+        if ($queue === '' || !in_array($queue, array_column($this->loadQueues(), 'uniqid'), true)) {
+            $this->view->message = 'Выберите существующую очередь';
+            return;
+        }
+
+        $payload = ['name' => $name, 'mode' => $mode, 'queue' => $queue];
+
+        if ($this->request->getPost('members') !== null) {
+            $membersRaw = (string)$this->request->getPost('members');
+            $members = json_decode($membersRaw, true);
+            if (!is_array($members)) {
+                $members = array_values(array_filter(array_map('trim', preg_split('/[\s,;]+/', $membersRaw) ?: [])));
+            }
+            $payload['members'] = $members;
+        }
+        if ($this->request->getPost('schedule') !== null) {
+            $schedule = json_decode((string)$this->request->getPost('schedule'), true);
+            if (!is_array($schedule)) {
+                $schedule = json_decode((string)($cur['schedule_json'] ?? ''), true)
+                    ?: \PredictiveDialerDev\CampaignDb::defaultSchedule();
+            }
+            $days = $this->request->getPost('days');
+            if (is_array($days)) {
+                $schedule['days'] = array_values(array_map('intval', $days));
+            }
+            $start = trim((string)$this->request->getPost('schedule_start'));
+            $end = trim((string)$this->request->getPost('schedule_end'));
+            if ($start !== '') {
+                $schedule['start'] = $start;
+            }
+            if ($end !== '') {
+                $schedule['end'] = $end;
+            }
+            $payload['schedule'] = $schedule;
+        }
+
+        $ratio = $this->request->getPost('dial_ratio');
+        if ($ratio !== null) {
+            $payload['dial_ratio'] = (float)str_replace(',', '.', (string)$ratio);
+        }
+        $maxc = $this->request->getPost('max_concurrent');
+        if ($maxc !== null) {
+            $payload['max_concurrent'] = (int)$maxc;
+        }
+        $maxa = $this->request->getPost('max_attempts');
+        if ($maxa !== null) {
+            $payload['max_attempts'] = (int)$maxa;
+        }
+        $retry = $this->request->getPost('retry_delay_minutes');
+        if ($retry !== null) {
+            $payload['retry_delay_minutes'] = (int)$retry;
+        }
+        $wrapup = $this->request->getPost('wrapup_seconds');
+        if ($wrapup !== null) {
+            $payload['wrapup_seconds'] = max(0, min(600, (int)$wrapup));
+        }
+        $cid = $this->request->getPost('caller_id');
+        if ($cid !== null) {
+            $payload['caller_id'] = preg_replace('/\D+/', '', (string)$cid) ?? '';
+        }
+        $cname = $this->request->getPost('caller_name');
+        if ($cname !== null) {
+            $payload['caller_name'] = trim((string)$cname);
+        }
+        $amd = $this->request->getPost('amd_enabled');
+        if ($amd !== null) {
+            $payload['amd_enabled'] = (string)$amd === '1' || $mode === 'robot';
+        } elseif ($mode === 'robot') {
+            $payload['amd_enabled'] = true;
+        }
+
+        try {
+            if (!$db->updateCampaign($id, $payload)) {
+                $this->view->message = 'Кампания не найдена';
+                return;
+            }
+            // Keep the worker's base config in sync when a running campaign is edited.
+            $updated = $db->getCampaign($id);
+            if ($updated && (string)$updated['status'] === 'running') {
+                $cfg = $this->loadConfig();
+                if (!empty($updated['queue'])) {
+                    $cfg['queue'] = (string)$updated['queue'];
+                }
+                $cfg['amd_enabled'] = !empty($updated['amd_enabled']) || $mode === 'robot';
+                if (!empty($updated['caller_id'])) {
+                    $cfg['caller_id'] = (string)$updated['caller_id'];
+                }
+                if (!empty($updated['caller_name'])) {
+                    $cfg['caller_name'] = (string)$updated['caller_name'];
+                }
+                try {
+                    $this->saveConfig($cfg);
+                } catch (\Throwable $e) {
+                    // Read-only conf.json must not break saving campaign settings.
+                }
+            }
+            $raw = $this->readCampaignContacts();
+            $import = ['added' => 0, 'skipped' => 0, 'invalid' => 0];
+            if ($raw !== '') {
+                $import = $db->importText($raw, $id, false);
+            }
+            if (!empty($payload['amd_enabled']) || $mode === 'robot' || $mode === 'informant') {
+                $this->requireDialer();
+                \PredictiveDialerDev\AmdDialplan::ensure();
+            }
+            $this->view->success = true;
+            $msg = "Кампания «{$name}» обновлена";
+            if ($import['added'] > 0) {
+                $msg .= ", контактов добавлено: {$import['added']}";
+            }
+            if ($import['skipped'] > 0) {
+                $msg .= ", пропущено: {$import['skipped']}";
+            }
+            if ($import['invalid'] > 0) {
+                $msg .= ", неверных: {$import['invalid']}";
+            }
+            $this->view->message = $msg;
+            $this->view->data = [
+                'id' => $id,
+                'import' => $import,
+                'campaigns' => $this->safeCampaigns(),
+                'status' => $this->buildStatus($this->loadConfig()),
+            ];
+        } catch (\Throwable $e) {
+            $this->view->message = 'Ошибка сохранения: ' . $e->getMessage();
+        }
+    }
+
+    /** Contacts pasted into the textarea plus an optional CSV/XLSX upload. */
+    private function readCampaignContacts(): string
+    {
+        $phones = trim((string)$this->request->getPost('phones'));
+        if ($phones !== '') {
+            $phones = preg_replace('/[\s,;]+/', "\n", $phones) ?? '';
+        }
+        return trim($phones . "\n" . $this->readUploadedLeadsText());
+    }
+
     public function previewImportAction(): void
     {
         $this->view->success = false;

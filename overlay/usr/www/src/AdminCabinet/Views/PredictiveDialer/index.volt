@@ -58,6 +58,7 @@
                 </div>
                 <div class="ss-pd-camp-actions">
                     <button type="button" class="ui mini button ss-pd-camp-stats" data-id="{{ c['id'] }}">Статистика</button>
+                    <button type="button" class="ui mini button ss-pd-camp-edit" data-id="{{ c['id'] }}">Изменить</button>
                     {% if c['status'] != 'running' %}
                     <button type="button" class="ui mini positive button ss-pd-camp-run" data-id="{{ c['id'] }}">Запустить</button>
                     {% else %}
@@ -94,7 +95,7 @@
     <div class="ss-pd-wiz" role="dialog" aria-modal="true">
         <div class="ss-pd-wiz-head">
             <div>
-                <h2>Новая компания</h2>
+                <h2 id="ss-pd-wiz-title">Новая компания</h2>
                 <p class="ss-pd-wiz-sub" id="ss-pd-wiz-sub">Шаг 1 из 4 — тип кампании</p>
             </div>
             <button type="button" class="ss-pd-wiz-close" id="ss-pd-wiz-close" aria-label="Закрыть">&times;</button>
@@ -128,9 +129,13 @@
             </section>
 
             <section class="ss-pd-step" data-step="2" hidden>
-                <label class="ss-pd-label">База номеров (CSV или XLSX)</label>
+                <label class="ss-pd-label" id="wiz-base-label">База номеров (CSV или XLSX)</label>
                 <input type="file" id="wiz-file" accept=".csv,.txt,.xlsx,.xls,text/csv">
-                <p class="ss-pd-hint">Столбцы: phone или phone,name. После выбора файла — предпросмотр. Номера, с которыми уже состоялся разговор, повторно не добавляются.</p>
+                <p class="ss-pd-hint" id="wiz-base-hint">Столбцы: phone или phone,name. После выбора файла — предпросмотр. Номера, с которыми уже состоялся разговор, повторно не добавляются.</p>
+                <div id="wiz-phones-wrap" hidden>
+                    <label class="ss-pd-label">Или вставьте номера</label>
+                    <textarea id="wiz-phones" class="ss-pd-input" rows="3" placeholder="79001234567&#10;79007654321"></textarea>
+                </div>
                 <div class="ss-pd-preview-meta" id="wiz-preview-meta"></div>
                 <div class="ss-pd-table-wrap">
                     <table class="ui celled compact table" id="wiz-preview">
@@ -307,7 +312,9 @@
     step: 1,
     mode: 'manager',
     file: null,
-    previewOk: false
+    previewOk: false,
+    editId: 0,
+    members: null
   };
 
   function toastOk(msg) {
@@ -333,6 +340,7 @@
     var html = list.map(function (c) {
       var leads = c.leads || {};
       var statsBtn = '<button type="button" class="ui mini button ss-pd-camp-stats" data-id="'+c.id+'">Статистика</button>';
+      var editBtn = '<button type="button" class="ui mini button ss-pd-camp-edit" data-id="'+c.id+'">Изменить</button>';
       var runBtn = c.status !== 'running'
         ? '<button type="button" class="ui mini positive button ss-pd-camp-run" data-id="'+c.id+'">Запустить</button>'
         : '<button type="button" class="ui mini button ss-pd-camp-pause" data-id="'+c.id+'">Пауза</button>';
@@ -342,7 +350,7 @@
         '<span class="ss-pd-tag ss-pd-tag-'+c.status+'">'+(statusLabels[c.status]||c.status)+'</span>' +
         (c.in_schedule ? '<span class="ss-pd-tag is-ok">в окне</span>' : '<span class="ss-pd-tag">вне окна</span>') +
         '<span class="ss-pd-muted">'+(c.queue||'')+'</span></div></div>' +
-        '<div class="ss-pd-camp-actions">'+statsBtn+runBtn+
+        '<div class="ss-pd-camp-actions">'+statsBtn+editBtn+runBtn+
         '<button type="button" class="ui mini button ss-pd-camp-del" data-id="'+c.id+'">Удалить</button></div></div>' +
         '<div class="ss-pd-camp-stats">' +
         '<span>Всего <b>'+(c.leads_total||0)+'</b></span>' +
@@ -376,13 +384,42 @@
     });
   }
 
+  function setWizardMode(mode) {
+    mode = mode || 'manager';
+    wiz.mode = mode;
+    $('.ss-pd-mode').removeClass('is-on').filter('[data-mode="'+mode+'"]').addClass('is-on');
+    if (mode === 'robot') $('#wiz-amd').prop('checked', true);
+  }
+
   function openWiz() {
     wiz.step = 1; wiz.mode = 'manager'; wiz.file = null; wiz.previewOk = false;
+    wiz.editId = 0; wiz.members = null;
+    $('#ss-pd-wiz-title').text('Новая компания');
+    $('#wiz-base-label').text('База номеров (CSV или XLSX)');
+    $('#wiz-base-hint').text('Столбцы: phone или phone,name. После выбора файла — предпросмотр. Номера, с которыми уже состоялся разговор, повторно не добавляются.');
+    $('#wiz-phones-wrap').prop('hidden', true);
+    $('#wiz-phones').val('');
     $('#wiz-name').val('');
     $('#wiz-file').val('');
     $('#wiz-preview tbody').empty();
     $('#wiz-preview-meta').text('');
-    $('.ss-pd-mode').removeClass('is-on').filter('[data-mode="manager"]').addClass('is-on');
+    $('#wiz-days input').prop('checked', false).filter('[value="1"],[value="2"],[value="3"],[value="4"],[value="5"]').prop('checked', true);
+    $('#wiz-start').val('09:00');
+    $('#wiz-end').val('20:00');
+    $('#wiz-ratio').val('1.0');
+    $('#wiz-maxc').val('3');
+    $('#wiz-attempts').val('3');
+    $('#wiz-retry').val('30');
+    $('#wiz-wrapup').val('3');
+    $('#wiz-cname').val(wiz.defaults ? wiz.defaults.cname : '');
+    $('#wiz-amd').prop('checked', false);
+    setWizardMode('manager');
+    wiz.suppressMembersLoad = true;
+    if (wiz.defaults) {
+      $('#wiz-queue').dropdown('set selected', wiz.defaults.queue);
+      $('#wiz-cid').dropdown('set selected', wiz.defaults.cid);
+    }
+    wiz.suppressMembersLoad = false;
     $('#ss-pd-wiz').prop('hidden', false);
     $('body').addClass('ss-pd-wiz-open');
     showStep(1);
@@ -391,6 +428,63 @@
   function closeWiz() {
     $('#ss-pd-wiz').prop('hidden', true);
     $('body').removeClass('ss-pd-wiz-open');
+  }
+  function openEdit(id) {
+    $.getJSON(base + 'campaignInfo', { id: id }, function (res) {
+      if (!res || !res.success || !res.data || !res.data.campaign) {
+        toastErr((res && res.message) || 'Кампания не найдена');
+        return;
+      }
+      var c = res.data.campaign;
+      var schedule = c.schedule || {};
+      var days = schedule.days || [];
+      if (!days.length) days = [1, 2, 3, 4, 5];
+      wiz.editId = Number(id);
+      wiz.file = null;
+      wiz.previewOk = false;
+      wiz.members = Array.isArray(c.members) ? c.members.map(String) : [];
+      $('#ss-pd-wiz-title').text('Редактирование: ' + (c.name || ('#' + id)));
+      $('#wiz-base-label').text('Добавить контакты (CSV или XLSX) — необязательно');
+      $('#wiz-base-hint').text('Текущая база сохранится. Новые номера добавятся в кампанию; уже поговорившие пропускаются.');
+      $('#wiz-phones-wrap').prop('hidden', false);
+      $('#wiz-phones').val('');
+      $('#wiz-name').val(c.name || '');
+      $('#wiz-file').val('');
+      $('#wiz-preview tbody').empty();
+      $('#wiz-preview-meta').text('');
+      $('#wiz-days input').prop('checked', false);
+      days.forEach(function (d) {
+        $('#wiz-days input[value="' + String(d) + '"]').prop('checked', true);
+      });
+      $('#wiz-start').val(schedule.start || '09:00');
+      $('#wiz-end').val(schedule.end || '20:00');
+      $('#wiz-ratio').val(c.dial_ratio != null ? c.dial_ratio : 1.0);
+      $('#wiz-maxc').val(c.max_concurrent != null ? c.max_concurrent : 3);
+      $('#wiz-attempts').val(c.max_attempts != null ? c.max_attempts : 3);
+      $('#wiz-retry').val(c.retry_delay_minutes != null ? c.retry_delay_minutes : 30);
+      $('#wiz-wrapup').val(c.wrapup_seconds != null ? c.wrapup_seconds : 3);
+      $('#wiz-cname').val(c.caller_name || '');
+      $('#wiz-amd').prop('checked', !!Number(c.amd_enabled));
+      setWizardMode(c.mode || 'manager');
+      if (c.caller_id) {
+        var $cid = $('#wiz-cid');
+        if (!$cid.find('option[value="' + c.caller_id + '"]').length) {
+          $cid.append('<option value="' + c.caller_id + '">' + c.caller_id + '</option>');
+        }
+        $cid.dropdown('set selected', String(c.caller_id));
+      }
+      wiz.suppressMembersLoad = true;
+      $('#wiz-queue').dropdown('set selected', c.queue || '');
+      wiz.suppressMembersLoad = false;
+      $('#ss-pd-wiz').prop('hidden', false);
+      $('body').addClass('ss-pd-wiz-open');
+      showStep(1);
+      setTimeout(function () {
+        if (!$('#wiz-members input').length) loadMembers();
+      }, 150);
+    }).fail(function () {
+      toastErr('Не удалось получить кампанию');
+    });
   }
   function showStep(n) {
     wiz.step = n;
@@ -407,24 +501,35 @@
       3: 'Шаг 3 из 4 — дни и время',
       4: 'Шаг 4 из 4 — настройки прозвона'
     };
+    if (wiz.editId && n === 2) titles[2] = 'Шаг 2 из 4 — добавить контакты';
     $('#ss-pd-wiz-sub').text(titles[n] || '');
     $('#ss-pd-wiz-prev').prop('disabled', n === 1);
-    $('#ss-pd-wiz-next').text(n === 4 ? 'Создать кампанию' : 'Далее');
+    $('#ss-pd-wiz-next').text(n === 4 ? (wiz.editId ? 'Сохранить' : 'Создать кампанию') : 'Далее');
   }
 
   function loadMembers() {
+    if (wiz.suppressMembersLoad) return;
     var q = $('#wiz-queue').val();
     if (!q) return;
     $.getJSON(base + 'queueMembers', { queue: q }, function (res) {
       var list = (res && res.data && res.data.members) || [];
       if (!list.length) {
         $('#wiz-members').html('<span class="ss-pd-muted">В очереди нет участников</span>');
+        wiz.members = null;
         return;
       }
       $('#wiz-members').html(list.map(function (m) {
         return '<label class="ss-pd-member"><input type="checkbox" value="'+m.extension+'" checked> ' +
           $('<div/>').text(m.name + ' · ' + m.extension).html() + '</label>';
       }).join(''));
+      if (wiz.members !== null) {
+        var wanted = wiz.members.map(String);
+        $('#wiz-members input').prop('checked', false);
+        $('#wiz-members input').each(function () {
+          if (wanted.indexOf(String(this.value)) !== -1) this.checked = true;
+        });
+        wiz.members = null;
+      }
     });
   }
 
@@ -434,6 +539,10 @@
       return true;
     }
     if (n === 2) {
+      if (wiz.editId) {
+        if (wiz.file && !wiz.previewOk) { toastErr('Дождитесь предпросмотра или исправьте файл'); return false; }
+        return true;
+      }
       if (!wiz.file) { toastErr('Загрузите CSV или XLSX'); return false; }
       if (!wiz.previewOk) { toastErr('Дождитесь предпросмотра или исправьте файл'); return false; }
       return true;
@@ -455,6 +564,7 @@
     var members = [];
     $('#wiz-members input:checked').each(function () { members.push(String(this.value)); });
     var fd = new FormData();
+    if (wiz.editId) fd.append('id', wiz.editId);
     fd.append('name', $('#wiz-name').val());
     fd.append('mode', wiz.mode);
     fd.append('queue', $('#wiz-queue').val());
@@ -473,10 +583,12 @@
     fd.append('caller_id', $('#wiz-cid').val());
     fd.append('caller_name', $('#wiz-cname').val());
     fd.append('amd_enabled', $('#wiz-amd').is(':checked') ? '1' : '0');
+    var phones = $.trim($('#wiz-phones').val());
+    if (phones) fd.append('phones', phones);
     if (wiz.file) fd.append('file', wiz.file);
     $btn.addClass('loading disabled');
     $.ajax({
-      url: base + 'createCampaign',
+      url: base + (wiz.editId ? 'updateCampaign' : 'createCampaign'),
       method: 'POST',
       data: fd,
       processData: false,
@@ -484,7 +596,7 @@
       dataType: 'json'
     }).done(function (res) {
       if (res && res.success) {
-        toastOk(res.message || 'Создано');
+        toastOk(res.message || (wiz.editId ? 'Сохранено' : 'Создано'));
         closeWiz();
         if (res.data && res.data.campaigns) paintCampaigns(res.data.campaigns);
         if (res.data && res.data.status) paintStatus(res.data.status);
@@ -605,6 +717,11 @@
     $('#page-header').hide();
     $('#wiz-queue').dropdown({ onChange: loadMembers });
     $('#wiz-cid').dropdown();
+    wiz.defaults = {
+      queue: $('#wiz-queue').val() || '',
+      cid: $('#wiz-cid').val() || '',
+      cname: $('#wiz-cname').val() || ''
+    };
 
     $('#ss-pd-add-campaign').on('click', openWiz);
     $('#ss-pd-wiz-close, #ss-pd-wiz-cancel').on('click', closeWiz);
@@ -612,10 +729,7 @@
       if (e.target === this) closeWiz();
     });
     $('.ss-pd-mode').on('click', function () {
-      $('.ss-pd-mode').removeClass('is-on');
-      $(this).addClass('is-on');
-      wiz.mode = $(this).data('mode');
-      if (wiz.mode === 'robot') $('#wiz-amd').prop('checked', true);
+      setWizardMode($(this).data('mode'));
     });
     $('#ss-pd-wiz-prev').on('click', function () {
       if (wiz.step > 1) showStep(wiz.step - 1);
@@ -685,6 +799,11 @@
       e.preventDefault();
       e.stopPropagation();
       openStats($(this).data('id'), $(this).closest('.ss-pd-camp').find('h3').text());
+    });
+    $(document).on('click', '.ss-pd-camp-edit', function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      openEdit($(this).data('id'));
     });
     $(document).on('click', '.ss-pd-camp', function (e) {
       if ($(e.target).closest('button, a, input, select, textarea').length) return;

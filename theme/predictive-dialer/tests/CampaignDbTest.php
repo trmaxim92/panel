@@ -41,6 +41,7 @@ final class CampaignDbTest
         $this->testCountUnassignedInFlight();
         $this->testDeleteCampaignRefusedWhileInFlight();
         $this->testContactedPhoneIsNotDialedAgain();
+        $this->testUpdateCampaignParameters();
     }
 
     private function testNormalizePhone(): void
@@ -362,6 +363,48 @@ final class CampaignDbTest
         $pdo = new PDO('sqlite:' . $dbPath);
         $pdo->exec("INSERT INTO leads(campaign_id, phone, status) VALUES($b, '$phone', 'new')");
         Assert::same(null, $db->nextDialable($b), 'contacted phone is not dialed again');
+        @unlink($dbPath);
+    }
+
+    private function testUpdateCampaignParameters(): void
+    {
+        $dbPath = sys_get_temp_dir() . '/pd_update_' . bin2hex(random_bytes(3)) . '.db';
+        $db = new CampaignDb($dbPath);
+        $id = $db->createCampaign([
+            'name' => 'Old',
+            'queue' => 'QUEUE-OLD',
+            'members' => ['204'],
+            'dial_ratio' => 2.0,
+            'wrapup_seconds' => 5,
+        ]);
+
+        $ok = $db->updateCampaign($id, [
+            'name' => 'New',
+            'mode' => 'robot',
+            'queue' => 'QUEUE-NEW',
+            'members' => ['207'],
+            'dial_ratio' => 1.0,
+            'max_concurrent' => 1,
+            'max_attempts' => 2,
+            'retry_delay_minutes' => 10,
+            'wrapup_seconds' => 7,
+            'caller_id' => '79016201419',
+            'caller_name' => 'Sales',
+            'amd_enabled' => true,
+            'schedule' => ['days' => [1, 2], 'start' => '10:00', 'end' => '18:00', 'timezone' => 'Europe/Moscow'],
+        ]);
+        Assert::same(true, $ok, 'campaign update returns true');
+
+        $camp = $db->getCampaign($id);
+        Assert::same('New', $camp['name'] ?? null, 'name updated');
+        Assert::same('robot', $camp['mode'] ?? null, 'mode updated');
+        Assert::same('QUEUE-NEW', $camp['queue'] ?? null, 'queue updated');
+        Assert::same(['207'], json_decode((string)$camp['members_json'], true), 'members updated');
+        Assert::same(1.0, (float)$camp['dial_ratio'], 'ratio updated');
+        Assert::same(1, (int)$camp['max_concurrent'], 'max concurrent updated');
+        Assert::same(7, (int)$camp['wrapup_seconds'], 'wrapup updated');
+        Assert::same(1, (int)$camp['amd_enabled'], 'amd updated');
+        Assert::same([1, 2], json_decode((string)$camp['schedule_json'], true)['days'] ?? null, 'schedule updated');
         @unlink($dbPath);
     }
 }
