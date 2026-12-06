@@ -176,7 +176,7 @@ final class AmdDialplan
             'dialplan add extension s,7,UserEvent(PredictiveAmd,LeadID:${PREDICTIVE_LEAD_ID},Status:MACHINE,Cause:${AMDCAUSE}) into pred-bridge',
             'dialplan add extension s,8,Hangup() into pred-bridge',
             'dialplan add extension s,9,NoOp(amd-pad) into pred-bridge',
-            'dialplan add extension s,10,GotoIf($[${CHANNEL_EXISTS(${CUT(CHANNEL,\\;,1)};1)}!=1]?7:11) into pred-bridge',
+            'dialplan add extension s,10,GotoIf($[${CHANNEL_EXISTS(${CUT(CHANNEL(name),\\;,1)};1)}!=1]?7:11) into pred-bridge',
             'dialplan add extension s,11,UserEvent(PredictiveAmd,LeadID:${PREDICTIVE_LEAD_ID},Status:HUMAN,Cause:${AMDCAUSE}) into pred-bridge',
             'dialplan add extension s,12,GotoIf($[${LEN(${PRED_DIAL})}>0]?18:30) into pred-bridge',
             'dialplan add extension s,13,Queue(${PRED_QUEUE},tT) into pred-bridge',
