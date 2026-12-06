@@ -16,6 +16,7 @@
   var state = { queue: '', supervisor: '', queueSig: '', last: null };
   var $supervisor, $queue, $emp, $ext, $waiting, $agents, $calls, $empty, $toast;
   var inFlight = false;
+  var pendingReload = false;
   var timer = null;
   var lastToastText = '';
   var lastToastAt = 0;
@@ -210,23 +211,41 @@
   }
 
   function load() {
-    if (inFlight || document.hidden) {
+    if (document.hidden) {
+      return;
+    }
+    if (inFlight) {
+      // A poll started with the previous queue is still running: repeat the
+      // request right after it finishes instead of dropping the user action.
+      pendingReload = true;
       return;
     }
     inFlight = true;
-    $.getJSON(root + 'list', { queue: state.queue || $queue.val() || '' })
+    var queue = state.queue || $queue.val() || '';
+    $.getJSON(root + 'list', { queue: queue })
       .done(function (res) {
         if (!res || res.success === false) {
           showToast((res && res.message) || 'AMI недоступен', false);
           return;
         }
-        render(res.data || {});
+        var data = res.data || {};
+        // Ignore a delayed answer for the queue that is no longer selected,
+        // otherwise the dropdown jumps back to the previous department.
+        if (data.queue && state.queue && data.queue !== state.queue) {
+          pendingReload = true;
+          return;
+        }
+        render(data);
       })
       .fail(function () {
         showToast('Сервер недоступен', false);
       })
       .always(function () {
         inFlight = false;
+        if (pendingReload) {
+          pendingReload = false;
+          load();
+        }
       });
   }
 
@@ -301,7 +320,6 @@
 
     $queue.on('change', function () {
       state.queue = $queue.val();
-      state.queueSig = '';
       load();
     });
 
