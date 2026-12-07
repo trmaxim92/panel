@@ -781,6 +781,7 @@ final class DialerTest
             'caller_id' => '79016206510',
             'caller_name' => 'Test',
             'outgoing_context' => 'outgoing',
+            'agent_statuses' => [],
         ], $db, $ami);
         $r = $d->tick();
         Assert::same(1, (int)($r['started'] ?? 0), 'one idle operator → one call for the whole queue');
