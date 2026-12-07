@@ -11,6 +11,11 @@
     listening: 'Подслушивает',
     offline: 'Отключён'
   };
+  var SOFT_LABELS = {
+    online: 'На линии',
+    dial: 'Обзвон',
+    busy: 'Занят'
+  };
 
   var root = null;
   var state = { queue: '', supervisor: '', queueSig: '', last: null };
@@ -123,8 +128,18 @@
 
     $agents.html(agents.map(function (agent) {
       var isSelf = String(agent.ext) === String(state.supervisor);
-      var rowClass = 'ss-ac-agent-row is-' + esc(agent.status);
+      var soft = agent.soft && SOFT_LABELS[agent.soft] ? agent.soft : '';
+      var rowClass = 'ss-ac-agent-row is-' + esc(agent.status) + (soft ? ' is-soft-' + esc(soft) : '');
       var selfBadge = isSelf ? '<span class="ss-ac-self-badge">Вы</span>' : '';
+      var softBadge = soft ? '<span class="ss-ac-soft is-' + esc(soft) + '">' + esc(SOFT_LABELS[soft]) + '</span>' : '';
+      var stateText = STATUS_LABELS[agent.status] || '';
+      if (soft === 'busy') {
+        stateText = SOFT_LABELS.busy;
+      } else if (soft === 'dial' && agent.status === 'available') {
+        stateText = SOFT_LABELS.dial;
+      } else if (soft === 'online' && agent.status === 'offline') {
+        stateText = SOFT_LABELS.online;
+      }
       var spy = '';
       if (agent.status === 'in_call' && agent.channel) {
         spy = '<button type="button" class="ss-ac-icon-btn ss-ac-agent-spy"'
@@ -135,8 +150,8 @@
         + '<td class="ss-ac-agent-cell">'
         + '<span class="ss-ac-ext-chip">' + esc(agent.ext) + '</span>'
         + '<span class="ss-ac-agent-meta">'
-        + '<span class="ss-ac-agent-name">' + (agent.name ? esc(agent.name) : '—') + selfBadge + '</span>'
-        + '<span class="ss-ac-agent-status">' + esc(STATUS_LABELS[agent.status] || '') + '</span>'
+        + '<span class="ss-ac-agent-name">' + (agent.name ? esc(agent.name) : '—') + selfBadge + softBadge + '</span>'
+        + '<span class="ss-ac-agent-status">' + esc(stateText) + '</span>'
         + '</span>'
         + '</td>'
         + '<td class="ss-ac-peer">' + (agent.peer ? esc(agent.peer) : '-') + '</td>'

@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace PredictiveDialerDev;
 
 require_once __DIR__ . '/OutboundRoute.php';
+require_once __DIR__ . '/AgentStatus.php';
 
 final class Dialer
 {
@@ -681,13 +682,29 @@ final class Dialer
             $blocked[$ext] = true;
         }
         $out = [];
+        $statuses = $this->agentStatuses();
         foreach ($list as $ext) {
-            if (empty($blocked[$ext])) {
-                $out[] = $ext;
+            if (!empty($blocked[$ext])) {
+                continue;
             }
+            // Softphone status is authoritative: only operators who switched to
+            // «Обзвон» take predictive calls. No statuses yet → legacy behaviour.
+            if ($statuses !== [] && ($statuses[$ext] ?? '') !== AgentStatus::DIAL) {
+                continue;
+            }
+            $out[] = $ext;
         }
         $this->dialableCache = $out;
         return $out;
+    }
+
+    /** @return array<string,string> extension => softphone status */
+    private function agentStatuses(): array
+    {
+        if (array_key_exists('agent_statuses', $this->cfg) && is_array($this->cfg['agent_statuses'])) {
+            return $this->cfg['agent_statuses'];
+        }
+        return AgentStatus::all();
     }
 
     private function claimOperatorDial(): string

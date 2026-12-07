@@ -368,6 +368,42 @@
     vertical-align: middle;
 }
 
+/* softphone presence (Эфир): На линии / Обзвон / Занят */
+.ss-ac-soft {
+    margin-left: 8px;
+    padding: 1px 8px;
+    border-radius: 10px;
+    background: #eef2f8;
+    color: #3d4252;
+    font-size: 11px;
+    font-weight: 600;
+    vertical-align: middle;
+}
+
+.ss-ac-soft.is-online {
+    background: #eefaf1;
+    color: #1d7a44;
+}
+
+.ss-ac-soft.is-dial {
+    background: #eaf2fd;
+    color: #1f6fb2;
+}
+
+.ss-ac-soft.is-busy {
+    background: #f3f4f6;
+    color: #8b90a0;
+}
+
+.ss-ac-agent-row.is-soft-busy td {
+    background: #fafafb;
+}
+
+.ss-ac-agent-row.is-soft-busy .ss-ac-agent-name,
+.ss-ac-agent-row.is-soft-busy .ss-ac-peer {
+    color: #9aa0ae;
+}
+
 .ss-ac-peer {
     font-variant-numeric: tabular-nums;
     color: #1a1d27;

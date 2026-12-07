@@ -55,7 +55,14 @@ class ActiveCallsController extends BaseController
             $calls = ActiveCallPairer::pair($channels, $extensions);
             $snapshot = QueueSnapshot::parse($queueData);
             $listening = $this->listeningExtensions($channels);
-            [$agents, $waiting] = $this->buildQueueView($snapshot, $calls, $listening, $extensions, $hints);
+            [$agents, $waiting] = $this->buildQueueView(
+                $snapshot,
+                $calls,
+                $listening,
+                $extensions,
+                $hints,
+                $this->softStatuses()
+            );
 
             $this->view->data = [
                 'queues'     => $queues,
@@ -279,6 +286,7 @@ class ActiveCallsController extends BaseController
      * @param array<string, true> $listening
      * @param array<string, string> $extensions
      * @param array<string, string> $hints
+     * @param array<string, string> $soft
      * @return array{0: array<int, array<string, mixed>>, 1: array<int, array<string, mixed>>}
      */
     private function buildQueueView(
@@ -286,7 +294,8 @@ class ActiveCallsController extends BaseController
         array $calls,
         array $listening,
         array $extensions,
-        array $hints
+        array $hints,
+        array $soft = []
     ): array {
         $callByAgent = [];
         foreach ($calls as $call) {
@@ -319,6 +328,7 @@ class ActiveCallsController extends BaseController
                 ),
                 'peer'    => $call['peer'] ?? '',
                 'channel' => $call['channel'] ?? '',
+                'soft'    => $soft[$ext] ?? '',
             ];
         }
         ksort($agents, SORT_NATURAL);
@@ -334,6 +344,33 @@ class ActiveCallsController extends BaseController
         usort($waiting, static fn (array $a, array $b): int => $a['position'] <=> $b['position']);
 
         return [array_values($agents), $waiting];
+    }
+
+    /**
+     * Softphone presence statuses written by /ss-status.php (online|dial|busy).
+     *
+     * @return array<string, string> extension => status
+     */
+    private function softStatuses(): array
+    {
+        $files = glob('/storage/usbdisk1/mikopbx/custom_modules/*/data/agent_status.json') ?: [];
+        foreach ($files as $file) {
+            $data = json_decode((string)@file_get_contents($file), true);
+            if (!is_array($data)) {
+                continue;
+            }
+            $result = [];
+            foreach ($data as $ext => $status) {
+                $ext = (string)$ext;
+                $status = is_array($status) ? (string)($status['status'] ?? '') : (string)$status;
+                if ($ext !== '' && $status !== '') {
+                    $result[$ext] = $status;
+                }
+            }
+            return $result;
+        }
+
+        return [];
     }
 
     /**

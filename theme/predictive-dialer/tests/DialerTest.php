@@ -42,6 +42,7 @@ final class DialerTest
             'campaign_paused' => false,
             'stuck_seconds' => 90,
             'skip_dialplan_install' => true,
+            'agent_statuses' => [],
         ];
         return new Dialer(array_merge($base, $cfg), $this->db, $this->ami);
     }
@@ -69,6 +70,7 @@ final class DialerTest
         $this->testCidSelectsTrunkAndMembers();
         $this->testDialEndSetsAgent();
         $this->testPausedOperatorIsNotDialable();
+        $this->testSoftphoneStatusFiltersOperators();
         $this->testCampaignAttemptLimitOnFailure();
         $this->testRatioWaitsForOperator();
         $this->testMachineOverridesMissedOperator();
@@ -430,6 +432,7 @@ final class DialerTest
             'caller_id' => '79016206510',
             'caller_name' => 'Test',
             'outgoing_context' => 'outgoing',
+            'agent_statuses' => [],
         ], $db, $ami);
         $r = $d->tick();
         Assert::same(1, (int)($r['started'] ?? 0), 'one free agent, one call');
@@ -561,6 +564,31 @@ final class DialerTest
             []
         );
         Assert::same([], $none, 'busy extension is skipped');
+    }
+
+    private function testSoftphoneStatusFiltersOperators(): void
+    {
+        Assert::same('online', \PredictiveDialerDev\AgentStatus::normalize('На линии'), 'online alias');
+        Assert::same('dial', \PredictiveDialerDev\AgentStatus::normalize('Обзвон'), 'dial alias');
+        Assert::same('busy', \PredictiveDialerDev\AgentStatus::normalize('Занят'), 'busy alias');
+        Assert::same(null, \PredictiveDialerDev\AgentStatus::normalize('unknown'), 'unknown status');
+
+        $id = (int)$this->db->addPhoneReturnId('79004440090');
+        $lead = $this->db->claimById($id);
+        $this->ami->idleExtensions = ['201' => true, '202' => true, '203' => true];
+        $d = $this->dialer([
+            'pred_members' => ['201', '202', '203'],
+            'agent_statuses' => ['201' => 'dial', '202' => 'busy', '203' => 'online'],
+            'force_free_agents' => 1,
+            'amd_enabled' => false,
+        ]);
+        $res = $d->originateLeadAsync($lead);
+        Assert::true(!empty($res['ok']), 'originate with status filter');
+        $last = $this->ami->sent[array_key_last($this->ami->sent)];
+        Assert::true(
+            str_contains((string)($last['Variable'] ?? ''), 'PRED_DIAL=Local/201@internal/n'),
+            'only «Обзвон» operator is dialed'
+        );
     }
 
     private function testCampaignAttemptLimitOnFailure(): void
@@ -714,6 +742,7 @@ final class DialerTest
             'retry_delay_minutes' => 30,
             'ring_timeout_ms' => 35000,
             'force_free_agents' => 0,
+            'agent_statuses' => [],
         ], $db, $ami);
         Assert::same(2, $d->availableSlots($camp), 'two idle operators, one talking → two slots');
         @unlink($dbPath);

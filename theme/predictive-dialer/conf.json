@@ -21,5 +21,6 @@
   "campaign_paused": false,
   "lab_mode": false,
   "force_free_agents": 0,
+  "agent_status_key": "",
   "worker_autostart": true
 }

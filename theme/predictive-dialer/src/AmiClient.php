@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace PredictiveDialerDev;
 
 require_once __DIR__ . '/OutboundRoute.php';
+require_once __DIR__ . '/AgentStatus.php';
 
 class AmiClient
 {
@@ -266,6 +267,11 @@ class AmiClient
                 continue;
             }
             if (!empty($msg['Paused']) && (string)$msg['Paused'] !== '0') {
+                // Softphone "Занят"/"Обзвон" pauses are ours: the dialer decides
+                // availability by AgentStatus, manual pauses still block.
+                if (str_starts_with((string)($msg['PausedReason'] ?? ''), AgentStatus::PAUSE_PREFIX)) {
+                    continue;
+                }
                 $paused[$m[1]] = true;
             }
         }

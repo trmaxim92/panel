@@ -1169,6 +1169,7 @@ class PredictiveDialerController extends BaseController
     private function requireDialer(): void
     {
         require_once self::MODULE_DIR . '/src/AmiClient.php';
+        require_once self::MODULE_DIR . '/src/AgentStatus.php';
         require_once self::MODULE_DIR . '/src/CampaignDb.php';
         require_once self::MODULE_DIR . '/src/SimpleXlsx.php';
         require_once self::MODULE_DIR . '/src/OutboundRoute.php';
@@ -1199,6 +1200,8 @@ class PredictiveDialerController extends BaseController
             'campaign_paused' => false,
             'lab_mode' => false,
             'force_free_agents' => 0,
+            // Shared key for the softphone presence API (/ss-status.php).
+            'agent_status_key' => '',
             // cron keepalive (bin/ensure-worker.sh) restores the worker after a restart
             'worker_autostart' => true,
         ];
